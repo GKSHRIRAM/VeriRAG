@@ -1,0 +1,78 @@
+project:
+  name: verirag
+  version: "1.0.0"
+
+corpus:
+  tickers: ["GOOGL", "META", "NVDA", "MSFT", "PYPL"]
+  sectors:
+    GOOGL: "Big-Tech"
+    META: "Big-Tech"
+    NVDA: "Big-Tech"
+    MSFT: "Big-Tech"
+    PYPL: "FinTech"
+  ciks:
+    GOOGL: "0001652044"
+    META: "0001326801"
+    NVDA: "0001045810"
+    MSFT: "0000789019"
+    PYPL: "0001633917"
+  fiscal_years: [2024, 2025]
+
+chunking:
+  prose_max_tokens: 512
+  prose_overlap_tokens: 64
+  table_max_tokens: 1024
+
+qdrant:
+  collection_name: "verirag_filings"
+  dense_model: "BAAI/bge-small-en-v1.5"
+  dense_dim: 384
+  sparse_model: "Qdrant/bm25"
+  rrf_k: 60
+  prefetch_limit: 30
+  rrf_top_n: 20
+  final_top_k: 6
+
+reranker:
+  model: "cross-encoder/ms-marco-MiniLM-L-6-v2"
+  backend: "onnx_int8"
+  timeout_ms: 250
+  warmup_on_start: true
+
+calculator:
+  max_expression_length: 256
+  max_ast_depth: 16
+  max_exponent: 100
+
+groq:
+  generator:
+    model: "openai/gpt-oss-120b"
+    temperature: 0.0
+    max_tokens: 2048
+    reasoning_format: "hidden"
+    input_cost_per_1m_usd: 0.33
+    output_cost_per_1m_usd: 0.71
+    min_delay_seconds: 0.5
+    max_retries: 4
+  judge:
+    model: "qwen/qwen3.8-27b"
+    temperature: 0.0
+    max_tokens: 1024
+    reasoning_format: "hidden"
+    input_cost_per_1m_usd: 0.80
+    output_cost_per_1m_usd: 4.00
+    min_delay_seconds: 1.0
+    max_retries: 4
+
+telemetry:
+  jsonl_path: "results/telemetry.jsonl"
+
+eval:
+  dataset_path: "data/eval/gold_dataset.jsonl"
+  sqlite_path: "results/eval_runs.sqlite"
+  report_path: "BENCHMARK_REPORT.md"
+  tiers:
+    - "tier1_dense_only"
+    - "tier2_dense_calc"
+    - "tier3_hybrid_calc"
+    - "tier4_full"
