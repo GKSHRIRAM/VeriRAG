@@ -18,6 +18,11 @@ _ENCODING = tiktoken.get_encoding("cl100k_base")
 _FILENAME_RE = re.compile(
     r"^(?P<ticker>[A-Z]{1,10})_(?P<fiscal_year>\d{4})_(?P<filing_type>10-K(?:-A)?)\.pdf$"
 )
+_UNIT_HINT_RE = re.compile(
+    r"\(\s*(?:\$?\s*in\s+(?:billions|millions|thousands)|in\s+(?:billions|millions|thousands)"
+    r"[^)]{0,40})\s*\)",
+    re.IGNORECASE,
+)
 
 
 class ParsedChunk(BaseModel):
@@ -52,6 +57,65 @@ class FilingMetadata:
 def count_tokens(text: str) -> int:
     """Count approximate tokens using cl100k_base."""
     return len(_ENCODING.encode(text, disallowed_special=()))
+
+
+def detect_unit_hint(text: str) -> str | None:
+    """Extract table unit hint such as 'in millions' or '$ in billions' from text."""
+    match = _UNIT_HINT_RE.search(text)
+    if match is None:
+        return None
+    return match.group(0).strip("() ").strip()
+
+
+def chunk_markdown_table(
+    table_md: str,
+    *,
+    max_tokens: int = 1024,
+    unit_hint: str | None = None,
+) -> list[str]:
+    """Chunk a Markdown table strictly on row boundaries without splitting mid-row.
+
+    Prepends the optional unit banner and the table header + separator rows to every
+    chunk and continuation chunk.
+    """
+    lines = [line.rstrip() for line in table_md.splitlines() if line.strip()]
+    if not lines:
+        return []
+
+    effective_hint = unit_hint or detect_unit_hint(table_md)
+    banner = f"*({effective_hint})*\n\n" if effective_hint else ""
+
+    if len(lines) < 3 or not lines[1].lstrip().startswith("|"):
+        joined_lines = "\n".join(lines)
+        full_text = f"{banner}{joined_lines}".strip()
+        return [full_text]
+
+    header_row = lines[0]
+    separator_row = lines[1]
+    data_rows = lines[2:]
+    prefix = f"{banner}{header_row}\n{separator_row}"
+    prefix_tokens = count_tokens(prefix)
+
+    chunks: list[str] = []
+    current_rows: list[str] = []
+    current_tokens = prefix_tokens
+
+    for row in data_rows:
+        row_tokens = count_tokens(row) + 1
+        if current_rows and current_tokens + row_tokens > max_tokens:
+            chunks.append("\n".join([prefix, *current_rows]))
+            current_rows = [row]
+            current_tokens = prefix_tokens + row_tokens
+        else:
+            current_rows.append(row)
+            current_tokens += row_tokens
+
+    if current_rows:
+        chunks.append("\n".join([prefix, *current_rows]))
+    elif not chunks:
+        chunks.append(prefix)
+
+    return chunks
 
 
 def parse_filing_metadata(
@@ -261,29 +325,40 @@ class DoclingFilingParser:
             page_num = int(getattr(prov[0], "page_no", 1)) if prov else buffer_page
 
             if "table" in label and hasattr(item, "export_to_markdown"):
+                preceding_context = " ".join(prose_buffer[-2:]) if prose_buffer else ""
                 flush_prose()
                 table_md = str(item.export_to_markdown(doc=document)).strip()
                 if not table_md:
                     continue
-                chunks.append(
-                    ParsedChunk(
-                        doc_id=doc_id,
-                        chunk_id=uuid4(),
-                        ticker=metadata.ticker,
-                        cik=metadata.cik,
-                        sector=metadata.sector,
-                        filing_type=metadata.filing_type,
-                        fiscal_year=metadata.fiscal_year,
-                        section=current_section,
-                        page_num=page_num,
-                        chunk_type="table",
-                        unit_hint=None,
-                        file_sha256=file_sha256,
-                        is_active=False,
-                        text=table_md,
-                        token_count=count_tokens(table_md),
-                    )
+                unit_hint = (
+                    detect_unit_hint(table_md)
+                    or detect_unit_hint(preceding_context)
+                    or (detect_unit_hint(current_heading) if current_heading else None)
                 )
+                for table_chunk in chunk_markdown_table(
+                    table_md,
+                    max_tokens=self.table_max_tokens,
+                    unit_hint=unit_hint,
+                ):
+                    chunks.append(
+                        ParsedChunk(
+                            doc_id=doc_id,
+                            chunk_id=uuid4(),
+                            ticker=metadata.ticker,
+                            cik=metadata.cik,
+                            sector=metadata.sector,
+                            filing_type=metadata.filing_type,
+                            fiscal_year=metadata.fiscal_year,
+                            section=current_section,
+                            page_num=page_num,
+                            chunk_type="table",
+                            unit_hint=unit_hint,
+                            file_sha256=file_sha256,
+                            is_active=False,
+                            text=table_chunk,
+                            token_count=count_tokens(table_chunk),
+                        )
+                    )
                 buffer_page = page_num
                 continue
 
