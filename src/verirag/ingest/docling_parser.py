@@ -23,6 +23,7 @@ _UNIT_HINT_RE = re.compile(
     r"[^)]{0,40})\s*\)",
     re.IGNORECASE,
 )
+_SEC_ITEM_RE = re.compile(r"\bitem\s+(\d{1,2}[a-z]?)\b", re.IGNORECASE)
 
 
 class ParsedChunk(BaseModel):
@@ -65,6 +66,14 @@ def detect_unit_hint(text: str) -> str | None:
     if match is None:
         return None
     return match.group(0).strip("() ").strip()
+
+
+def normalize_sec_section(heading: str) -> str | None:
+    """Map messy SEC filing headings to canonical 'Item X' labels."""
+    match = _SEC_ITEM_RE.search(heading)
+    if match is None:
+        return None
+    return f"Item {match.group(1).upper()}"
 
 
 def chunk_markdown_table(
@@ -368,6 +377,9 @@ class DoclingFilingParser:
 
             if "heading" in label or "title" in label:
                 flush_prose()
+                canonical_section = normalize_sec_section(raw_text)
+                if canonical_section is not None:
+                    current_section = canonical_section
                 current_heading = raw_text[:160]
                 buffer_page = page_num
             else:
