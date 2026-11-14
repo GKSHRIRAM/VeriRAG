@@ -216,6 +216,29 @@ class DocumentRegistry:
             conn.commit()
             return superseded_hashes
 
+    def reset_for_retry(self, doc_id: UUID, *, filing_type: str) -> UUID:
+        """Reset an incomplete PENDING/FAILED document row so ingestion can retry cleanly."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM document_chunks WHERE doc_id = %s", (doc_id,))
+            cur.execute(
+                """
+                UPDATE documents
+                SET filing_type = %s,
+                    status = 'PENDING',
+                    is_active = FALSE,
+                    chunk_count = 0,
+                    superseded_at = NULL,
+                    updated_at = NOW()
+                WHERE doc_id = %s
+                RETURNING doc_id
+                """,
+                (filing_type, doc_id),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            assert row is not None
+            return row["doc_id"]
+
     def mark_failed(self, doc_id: UUID) -> None:
         """Mark an incomplete document ingestion attempt as FAILED."""
         with self._connect() as conn, conn.cursor() as cur:

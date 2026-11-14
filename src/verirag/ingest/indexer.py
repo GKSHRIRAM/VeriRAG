@@ -144,49 +144,77 @@ class FilingIndexer:
                 doc_id=decision.doc_id,
             )
 
-        doc_id = uuid4()
-        self.registry.register_pending(
-            doc_id=doc_id,
-            ticker=metadata.ticker,
-            cik=metadata.cik,
-            sector=metadata.sector,
-            filing_type=metadata.filing_type,
-            fiscal_year=metadata.fiscal_year,
-            file_sha256=file_sha256,
-        )
-
-        chunks = self.parser.parse_pdf(
-            pdf_path,
-            doc_id=doc_id,
-            metadata=metadata,
-            file_sha256=file_sha256,
-        )
-        points = self._chunks_to_points(chunks)
-        self.store.upsert_chunks(points)
-
-        records = [
-            ChunkRecord(
-                chunk_id=c.chunk_id,
-                doc_id=doc_id,
-                section=c.section,
-                page_num=c.page_num,
-                chunk_type=c.chunk_type,
-                token_count=c.token_count,
+        if decision.action == "retry_incomplete" and decision.doc_id is not None:
+            doc_id = self.registry.reset_for_retry(
+                decision.doc_id,
+                filing_type=metadata.filing_type,
             )
-            for c in chunks
-        ]
-        superseded_hashes = self.registry.activate_document(
-            doc_id=doc_id,
-            ticker=metadata.ticker,
-            fiscal_year=metadata.fiscal_year,
-            chunks=records,
-        )
-        self.store.set_active_by_sha256(file_sha256, True)
-        for old_sha in superseded_hashes:
-            self.store.set_active_by_sha256(old_sha, False)
+            self.store.delete_by_sha256(file_sha256)
+        else:
+            doc_id = uuid4()
+            self.registry.register_pending(
+                doc_id=doc_id,
+                ticker=metadata.ticker,
+                cik=metadata.cik,
+                sector=metadata.sector,
+                filing_type=metadata.filing_type,
+                fiscal_year=metadata.fiscal_year,
+                file_sha256=file_sha256,
+            )
+
+        upserted = False
+        try:
+            chunks = self.parser.parse_pdf(
+                pdf_path,
+                doc_id=doc_id,
+                metadata=metadata,
+                file_sha256=file_sha256,
+            )
+            points = self._chunks_to_points(chunks)
+            self.store.upsert_chunks(points)
+            upserted = True
+
+            records = [
+                ChunkRecord(
+                    chunk_id=c.chunk_id,
+                    doc_id=doc_id,
+                    section=c.section,
+                    page_num=c.page_num,
+                    chunk_type=c.chunk_type,
+                    token_count=c.token_count,
+                )
+                for c in chunks
+            ]
+            superseded_hashes = self.registry.activate_document(
+                doc_id=doc_id,
+                ticker=metadata.ticker,
+                fiscal_year=metadata.fiscal_year,
+                chunks=records,
+            )
+            self.store.set_active_by_sha256(file_sha256, True)
+            for old_sha in superseded_hashes:
+                self.store.set_active_by_sha256(old_sha, False)
+        except Exception as exc:
+            if upserted:
+                self.store.delete_by_sha256(file_sha256)
+            self.registry.mark_failed(doc_id)
+            return IngestOutcome(
+                pdf_path=pdf_path,
+                status="failed",
+                file_sha256=file_sha256,
+                doc_id=doc_id,
+                error=str(exc),
+            )
 
         result_status: IngestResultStatus = (
-            "amended" if decision.action == "amend_existing" else "indexed"
+            "amended"
+            if decision.action == "amend_existing"
+            or (
+                decision.action == "retry_incomplete"
+                and decision.existing_active_sha256 is not None
+                and decision.existing_active_sha256 != file_sha256
+            )
+            else "indexed"
         )
         return IngestOutcome(
             pdf_path=pdf_path,
