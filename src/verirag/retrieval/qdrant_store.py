@@ -6,7 +6,42 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import BaseModel
 from qdrant_client import QdrantClient, models
+
+
+class RetrievedChunk(BaseModel):
+    """Retrieved passage with provenance metadata and similarity/fusion score."""
+
+    chunk_id: str
+    doc_id: str
+    ticker: str
+    cik: str = ""
+    sector: str = ""
+    filing_type: str = "10-K"
+    fiscal_year: int
+    section: str
+    page_num: int
+    chunk_type: str = "prose"
+    unit_hint: str | None = None
+    file_sha256: str = ""
+    text: str
+    score: float = 0.0
+
+    def format_citation(self) -> str:
+        """Render the canonical single-source-of-truth citation tag."""
+        return f"[{self.ticker} | FY{self.fiscal_year} | {self.section} | p.{self.page_num}]"
+
+
+class SearchFilter(BaseModel):
+    """Optional query-time metadata filters (is_active=True is always enforced)."""
+
+    ticker: str | None = None
+    tickers: list[str] | None = None
+    sector: str | None = None
+    fiscal_year: int | None = None
+    fiscal_years: list[int] | None = None
+    section: str | None = None
 
 
 @dataclass(frozen=True)
@@ -50,7 +85,7 @@ class QdrantHybridStore:
         self.url = url
         self.collection_name = collection_name
         self.dense_dim = dense_dim
-        self.client = client or QdrantClient(url=url, timeout=30.0)
+        self.client = client or QdrantClient(url=url, timeout=30.0, check_compatibility=False)
 
     def ensure_collection(self) -> None:
         """Create the hybrid collection and all mandatory payload indexes idempotently."""
@@ -197,3 +232,93 @@ class QdrantHybridStore:
             exact=True,
         )
         return int(result.count)
+
+    @staticmethod
+    def _build_filter(filters: SearchFilter | None = None) -> models.Filter:
+        """Build a Qdrant filter that unconditionally enforces is_active = true."""
+        must: list[models.Condition] = [
+            models.FieldCondition(key="is_active", match=models.MatchValue(value=True))
+        ]
+        if filters is not None:
+            if filters.ticker:
+                must.append(
+                    models.FieldCondition(
+                        key="ticker",
+                        match=models.MatchValue(value=filters.ticker.upper()),
+                    )
+                )
+            elif filters.tickers:
+                must.append(
+                    models.FieldCondition(
+                        key="ticker",
+                        match=models.MatchAny(any=[t.upper() for t in filters.tickers]),
+                    )
+                )
+            if filters.sector:
+                must.append(
+                    models.FieldCondition(
+                        key="sector",
+                        match=models.MatchValue(value=filters.sector),
+                    )
+                )
+            if filters.fiscal_year is not None:
+                must.append(
+                    models.FieldCondition(
+                        key="fiscal_year",
+                        match=models.MatchValue(value=filters.fiscal_year),
+                    )
+                )
+            elif filters.fiscal_years:
+                must.append(
+                    models.FieldCondition(
+                        key="fiscal_year",
+                        match=models.MatchAny(any=list(filters.fiscal_years)),
+                    )
+                )
+            if filters.section:
+                must.append(
+                    models.FieldCondition(
+                        key="section",
+                        match=models.MatchValue(value=filters.section),
+                    )
+                )
+        return models.Filter(must=must)
+
+    @staticmethod
+    def _to_retrieved_chunk(point: Any) -> RetrievedChunk:
+        payload = dict(point.payload or {})
+        return RetrievedChunk(
+            chunk_id=str(payload.get("chunk_id", point.id)),
+            doc_id=str(payload.get("doc_id", "")),
+            ticker=str(payload.get("ticker", "")),
+            cik=str(payload.get("cik", "")),
+            sector=str(payload.get("sector", "")),
+            filing_type=str(payload.get("filing_type", "10-K")),
+            fiscal_year=int(payload.get("fiscal_year", 0)),
+            section=str(payload.get("section", "Overview")),
+            page_num=int(payload.get("page_num", 1)),
+            chunk_type=str(payload.get("chunk_type", "prose")),
+            unit_hint=payload.get("unit_hint"),
+            file_sha256=str(payload.get("file_sha256", "")),
+            text=str(payload.get("text", "")),
+            score=float(getattr(point, "score", 0.0) or 0.0),
+        )
+
+    def search_dense(
+        self,
+        dense_vector: list[float],
+        *,
+        limit: int = 20,
+        filters: SearchFilter | None = None,
+    ) -> list[RetrievedChunk]:
+        """Execute active-filtered dense-only vector search (Tiers 1 & 2 baseline)."""
+        qdrant_filter = self._build_filter(filters)
+        response = self.client.query_points(
+            collection_name=self.collection_name,
+            query=dense_vector,
+            using="dense",
+            query_filter=qdrant_filter,
+            limit=limit,
+            with_payload=True,
+        )
+        return [self._to_retrieved_chunk(pt) for pt in response.points]
