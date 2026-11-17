@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 from qdrant_client import QdrantClient, models
@@ -322,3 +323,69 @@ class QdrantHybridStore:
             with_payload=True,
         )
         return [self._to_retrieved_chunk(pt) for pt in response.points]
+
+    def search_hybrid_rrf(
+        self,
+        dense_vector: list[float],
+        sparse_indices: list[int],
+        sparse_values: list[float],
+        *,
+        prefetch_limit: int = 30,
+        rrf_top_n: int = 20,
+        rrf_k: int = 60,
+        filters: SearchFilter | None = None,
+    ) -> list[RetrievedChunk]:
+        """Execute active-filtered native Qdrant Prefetch + RRF (k=60) hybrid search."""
+        qdrant_filter = self._build_filter(filters)
+        sparse_query = models.SparseVector(indices=sparse_indices, values=sparse_values)
+        response = self.client.query_points(
+            collection_name=self.collection_name,
+            prefetch=[
+                models.Prefetch(
+                    query=dense_vector,
+                    using="dense",
+                    filter=qdrant_filter,
+                    limit=prefetch_limit,
+                ),
+                models.Prefetch(
+                    query=sparse_query,
+                    using="bm25",
+                    filter=qdrant_filter,
+                    limit=prefetch_limit,
+                ),
+            ],
+            query=models.RrfQuery(rrf=models.Rrf(k=rrf_k)),
+            limit=rrf_top_n,
+            with_payload=True,
+        )
+        return [self._to_retrieved_chunk(pt) for pt in response.points]
+
+    def retrieve(
+        self,
+        query: str,
+        *,
+        embedder: Any,
+        mode: Literal["dense", "hybrid"] = "hybrid",
+        prefetch_limit: int = 30,
+        rrf_top_n: int = 20,
+        rrf_k: int = 60,
+        filters: SearchFilter | None = None,
+    ) -> tuple[list[RetrievedChunk], float]:
+        """Embed query and retrieve chunks in dense or hybrid mode, returning latency_ms."""
+        started = time.perf_counter()
+        dense_vec = embedder.embed_dense([query])[0]
+        if mode == "dense":
+            chunks = self.search_dense(dense_vec, limit=rrf_top_n, filters=filters)
+        else:
+            sparse_indices, sparse_values = embedder.embed_sparse([query])[0]
+            chunks = self.search_hybrid_rrf(
+                dense_vec,
+                sparse_indices,
+                sparse_values,
+                prefetch_limit=prefetch_limit,
+                rrf_top_n=rrf_top_n,
+                rrf_k=rrf_k,
+                filters=filters,
+            )
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return chunks, elapsed_ms
