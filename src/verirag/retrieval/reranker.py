@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -37,6 +38,7 @@ class CrossEncoderReranker:
         self,
         model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2",
         timeout_ms: int = 250,
+        max_workers: int = 2,
         scorer: Callable[[str, list[str]], list[float]] | None = None,
     ) -> None:
         self.model_name = model_name
@@ -44,6 +46,10 @@ class CrossEncoderReranker:
         self.timeout_ms = timeout_ms
         self._scorer = scorer
         self._model: Any | None = None
+        self._executor = ThreadPoolExecutor(
+            max_workers=max(1, max_workers),
+            thread_name_prefix="verirag-rerank",
+        )
 
     def _get_model(self) -> Any:
         if self._model is None:
@@ -57,6 +63,16 @@ class CrossEncoderReranker:
             return [float(s) for s in self._scorer(query, texts)]
         model = self._get_model()
         return [float(score) for score in model.rerank(query, texts)]
+
+    def warmup(self) -> float:
+        """Pre-warm the ONNX cross-encoder session at startup and return latency_ms."""
+        started = time.perf_counter()
+        self._score_sync("revenue growth", ["Total revenue in millions for fiscal year 2025."])
+        return round((time.perf_counter() - started) * 1000.0, 2)
+
+    def close(self) -> None:
+        """Shutdown the bounded reranker worker pool without blocking on hung calls."""
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     async def rerank(
         self,
@@ -93,8 +109,9 @@ class CrossEncoderReranker:
         started = time.perf_counter()
 
         try:
+            loop = asyncio.get_running_loop()
             scores = await asyncio.wait_for(
-                asyncio.to_thread(self._score_sync, query, texts),
+                loop.run_in_executor(self._executor, self._score_sync, query, texts),
                 timeout=timeout_sec,
             )
             elapsed_ms = (time.perf_counter() - started) * 1000.0
