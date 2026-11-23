@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
 
-from verirag.config import load_config
+from verirag.config import TierName, load_config
 from verirag.db.registry import DocumentRegistry
-from verirag.ingest.indexer import FilingIndexer
-from verirag.retrieval.qdrant_store import QdrantHybridStore
+from verirag.generation.agent import GroqCaller, VeriRAGAgent
+from verirag.ingest.indexer import FilingIndexer, HybridEmbedder
+from verirag.retrieval.qdrant_store import QdrantHybridStore, SearchFilter
+from verirag.retrieval.reranker import CrossEncoderReranker
 
 app = typer.Typer(
     name="verirag",
@@ -93,6 +97,77 @@ def ingest(
     console.print(
         f"[bold]Summary:[/bold] indexed={counts['indexed']}, amended={counts['amended']}, "
         f"skipped_unchanged={counts['skipped_unchanged']}, failed={counts['failed']}"
+    )
+
+
+@app.command("query")
+def query(
+    question: str = typer.Argument(..., help="Financial analysis question to answer."),
+    tier: TierName = typer.Option(
+        "tier4_full",
+        "--tier",
+        help="Ablation tier configuration to run.",
+    ),
+    ticker: str | None = typer.Option(None, "--ticker", help="Filter by single ticker."),
+    fiscal_year: int | None = typer.Option(
+        None,
+        "--fiscal-year",
+        help="Filter by fiscal year.",
+    ),
+    sector: str | None = typer.Option(None, "--sector", help="Filter by sector."),
+    section: str | None = typer.Option(None, "--section", help="Filter by SEC section."),
+    config_path: Path = typer.Option(
+        Path("config.yaml"),
+        "--config",
+        help="Path to VeriRAG YAML configuration file.",
+    ),
+) -> None:
+    """Execute a single grounded query and display answer, citations, latency, and cost."""
+    cfg = load_config(config_path)
+    store = QdrantHybridStore(
+        url=cfg.env.qdrant_url,
+        collection_name=cfg.qdrant.collection_name,
+        dense_dim=cfg.qdrant.dense_dim,
+    )
+    embedder = HybridEmbedder(
+        dense_model=cfg.qdrant.dense_model,
+        sparse_model=cfg.qdrant.sparse_model,
+    )
+    reranker = CrossEncoderReranker(
+        model_name=cfg.reranker.model,
+        timeout_ms=cfg.reranker.timeout_ms,
+    )
+    if cfg.reranker.warmup_on_start and tier == "tier4_full":
+        reranker.warmup()
+
+    caller = GroqCaller(api_key=cfg.env.groq_api_key, model_cfg=cfg.groq.generator)
+    agent = VeriRAGAgent(
+        cfg=cfg,
+        store=store,
+        embedder=embedder,
+        reranker=reranker,
+        caller=caller,
+    )
+    search_filter = SearchFilter(
+        ticker=ticker,
+        fiscal_year=fiscal_year,
+        sector=sector,
+        section=section,
+    )
+    try:
+        resp = asyncio.run(agent.answer(question, tier=tier, filters=search_filter))
+    finally:
+        reranker.close()
+
+    t = resp.telemetry
+    console.print(Panel(resp.answer, title=f"VeriRAG ({tier})", border_style="green"))
+    console.print(f"[bold]Citations:[/bold] {', '.join(resp.citations) or '(none)'}")
+    console.print(
+        f"[bold]Telemetry:[/bold] retrieval={t.retrieval_latency_ms:.1f}ms | "
+        f"rerank={t.rerank_status} ({t.rerank_latency_ms:.1f}ms, "
+        f"fallback={t.rerank_fallback_used}) | "
+        f"llm={t.llm_latency_ms:.1f}ms | tools={t.tool_calls_count} | "
+        f"tokens={t.input_tokens}/{t.output_tokens} | cost=${t.estimated_cost_usd:.6f}"
     )
 
 
