@@ -11,6 +11,8 @@ from rich.panel import Panel
 
 from verirag.config import TierName, load_config
 from verirag.db.registry import DocumentRegistry
+from verirag.eval.harness import AblationHarness
+from verirag.eval.judge import GroqJudge
 from verirag.generation.agent import GroqCaller, VeriRAGAgent
 from verirag.ingest.indexer import FilingIndexer, HybridEmbedder
 from verirag.retrieval.qdrant_store import QdrantHybridStore, SearchFilter
@@ -168,6 +170,88 @@ def query(
         f"fallback={t.rerank_fallback_used}) | "
         f"llm={t.llm_latency_ms:.1f}ms | tools={t.tool_calls_count} | "
         f"tokens={t.input_tokens}/{t.output_tokens} | cost=${t.estimated_cost_usd:.6f}"
+    )
+
+
+@app.command("eval")
+def run_eval(
+    all_tiers: bool = typer.Option(
+        False,
+        "--all-tiers",
+        help="Run all 4 unconfounded ablation tiers.",
+    ),
+    tier: list[TierName] | None = typer.Option(
+        None,
+        "--tier",
+        help="Specific tier(s) to run (repeatable).",
+    ),
+    run_id: str | None = typer.Option(
+        None,
+        "--run-id",
+        help="Resume or assign an explicit SQLite evaluation run ID.",
+    ),
+    limit: int | None = typer.Option(
+        None,
+        "--limit",
+        help="Optional cap on number of dataset queries to evaluate.",
+    ),
+    config_path: Path = typer.Option(
+        Path("config.yaml"),
+        "--config",
+        help="Path to VeriRAG YAML configuration file.",
+    ),
+) -> None:
+    """Execute the 4-tier ablation harness against real Groq APIs and save to SQLite."""
+    cfg = load_config(config_path)
+    target_tiers: list[TierName] = (
+        list(cfg.eval.tiers) if (all_tiers or not tier) else list(tier)
+    )
+
+    registry = DocumentRegistry(cfg.env.postgres_dsn)
+    corpus_count = len(registry.get_active_documents())
+    store = QdrantHybridStore(
+        url=cfg.env.qdrant_url,
+        collection_name=cfg.qdrant.collection_name,
+        dense_dim=cfg.qdrant.dense_dim,
+    )
+    embedder = HybridEmbedder(
+        dense_model=cfg.qdrant.dense_model,
+        sparse_model=cfg.qdrant.sparse_model,
+    )
+    reranker = CrossEncoderReranker(
+        model_name=cfg.reranker.model,
+        timeout_ms=cfg.reranker.timeout_ms,
+    )
+    if cfg.reranker.warmup_on_start and "tier4_full" in target_tiers:
+        reranker.warmup()
+
+    gen_caller = GroqCaller(api_key=cfg.env.groq_api_key, model_cfg=cfg.groq.generator)
+    judge_caller = GroqCaller(api_key=cfg.env.groq_api_key, model_cfg=cfg.groq.judge)
+    agent = VeriRAGAgent(
+        cfg=cfg,
+        store=store,
+        embedder=embedder,
+        reranker=reranker,
+        caller=gen_caller,
+    )
+    judge = GroqJudge(caller=judge_caller, model_cfg=cfg.groq.judge)
+    harness = AblationHarness(cfg=cfg, agent=agent, judge=judge)
+
+    try:
+        completed_id = asyncio.run(
+            harness.run(
+                tiers=target_tiers,
+                run_id=run_id,
+                corpus_count=corpus_count,
+                limit=limit,
+            )
+        )
+    finally:
+        reranker.close()
+
+    console.print(
+        f"[green]Evaluation run '{completed_id}' completed "
+        f"({len(target_tiers)} tiers) -> {cfg.eval.sqlite_path}[/green]"
     )
 
 
