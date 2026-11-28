@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import cast
 
 import typer
 from rich.console import Console
@@ -13,6 +14,7 @@ from verirag.config import TierName, load_config
 from verirag.db.registry import DocumentRegistry
 from verirag.eval.harness import AblationHarness
 from verirag.eval.judge import GroqJudge
+from verirag.eval.stats import render_benchmark_report
 from verirag.generation.agent import GroqCaller, VeriRAGAgent
 from verirag.ingest.indexer import FilingIndexer, HybridEmbedder
 from verirag.retrieval.qdrant_store import QdrantHybridStore, SearchFilter
@@ -105,7 +107,7 @@ def ingest(
 @app.command("query")
 def query(
     question: str = typer.Argument(..., help="Financial analysis question to answer."),
-    tier: TierName = typer.Option(
+    tier: str = typer.Option(
         "tier4_full",
         "--tier",
         help="Ablation tier configuration to run.",
@@ -126,6 +128,11 @@ def query(
 ) -> None:
     """Execute a single grounded query and display answer, citations, latency, and cost."""
     cfg = load_config(config_path)
+    if tier not in cfg.eval.tiers:
+        raise typer.BadParameter(
+            f"Unknown tier '{tier}'. Valid options: {', '.join(cfg.eval.tiers)}"
+        )
+    validated_tier = cast(TierName, tier)
     store = QdrantHybridStore(
         url=cfg.env.qdrant_url,
         collection_name=cfg.qdrant.collection_name,
@@ -157,7 +164,7 @@ def query(
         section=section,
     )
     try:
-        resp = asyncio.run(agent.answer(question, tier=tier, filters=search_filter))
+        resp = asyncio.run(agent.answer(question, tier=validated_tier, filters=search_filter))
     finally:
         reranker.close()
 
@@ -180,7 +187,7 @@ def run_eval(
         "--all-tiers",
         help="Run all 4 unconfounded ablation tiers.",
     ),
-    tier: list[TierName] | None = typer.Option(
+    tier: list[str] | None = typer.Option(
         None,
         "--tier",
         help="Specific tier(s) to run (repeatable).",
@@ -203,9 +210,16 @@ def run_eval(
 ) -> None:
     """Execute the 4-tier ablation harness against real Groq APIs and save to SQLite."""
     cfg = load_config(config_path)
-    target_tiers: list[TierName] = (
-        list(cfg.eval.tiers) if (all_tiers or not tier) else list(tier)
-    )
+    if all_tiers or not tier:
+        target_tiers: list[TierName] = list(cfg.eval.tiers)
+    else:
+        invalid = [t for t in tier if t not in cfg.eval.tiers]
+        if invalid:
+            raise typer.BadParameter(
+                f"Unknown tier(s): {', '.join(invalid)}. "
+                f"Valid options: {', '.join(cfg.eval.tiers)}"
+            )
+        target_tiers = [cast(TierName, t) for t in tier]
 
     registry = DocumentRegistry(cfg.env.postgres_dsn)
     corpus_count = len(registry.get_active_documents())
@@ -253,6 +267,30 @@ def run_eval(
         f"[green]Evaluation run '{completed_id}' completed "
         f"({len(target_tiers)} tiers) -> {cfg.eval.sqlite_path}[/green]"
     )
+
+
+@app.command("report")
+def report(
+    output: Path = typer.Option(
+        Path("BENCHMARK_REPORT.md"),
+        "--output",
+        help="Destination path for the rendered Markdown benchmark report.",
+    ),
+    run_id: str | None = typer.Option(
+        None,
+        "--run-id",
+        help="Specific SQLite run ID to render (defaults to latest run).",
+    ),
+    config_path: Path = typer.Option(
+        Path("config.yaml"),
+        "--config",
+        help="Path to VeriRAG YAML configuration file.",
+    ),
+) -> None:
+    """Render BENCHMARK_REPORT.md with McNemar's test and failure taxonomy from SQLite."""
+    cfg = load_config(config_path)
+    render_benchmark_report(cfg.eval.sqlite_path, output, run_id=run_id)
+    console.print(f"[green]Benchmark report written to {output}[/green]")
 
 
 if __name__ == "__main__":
