@@ -160,8 +160,7 @@ def render_benchmark_report(
     run_meta, rows = _load_run_and_results(Path(sqlite_path), run_id=run_id)
     tiers_present = list(dict.fromkeys(str(r["tier"]) for r in rows))
     total_cost = sum(
-        float(r["estimated_cost_usd"] or 0.0) + float(r["judge_cost_usd"] or 0.0)
-        for r in rows
+        float(r["estimated_cost_usd"] or 0.0) + float(r["judge_cost_usd"] or 0.0) for r in rows
     )
 
     lines: list[str] = [
@@ -290,9 +289,7 @@ def render_benchmark_report(
         ]
     )
     failed_rows = [r for r in rows if r.get("failure_tag")]
-    failed_rows.sort(
-        key=lambda r: (0 if r["tier"] == "tier4_full" else 1, str(r["query_id"]))
-    )
+    failed_rows.sort(key=lambda r: (0 if r["tier"] == "tier4_full" else 1, str(r["query_id"])))
     if not failed_rows:
         lines.append("| (none) | — | — | — | No tagged failures in this run. |")
     else:

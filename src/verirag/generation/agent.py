@@ -168,9 +168,7 @@ class GroqCaller:
         kwargs: dict[str, Any] = {
             "model": self.model_cfg.model,
             "messages": messages,
-            "temperature": (
-                self.model_cfg.temperature if temperature is None else temperature
-            ),
+            "temperature": (self.model_cfg.temperature if temperature is None else temperature),
             "max_tokens": self.model_cfg.max_tokens,
             "reasoning_format": self.model_cfg.reasoning_format,
         }

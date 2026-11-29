@@ -135,9 +135,13 @@ def test_cli_report_command_renders_from_sqlite(tmp_path: Path) -> None:
         }
     )
 
-    cfg_text = Path("config.yaml").read_text(encoding="utf-8").replace(
-        'sqlite_path: "results/eval_runs.sqlite"',
-        f'sqlite_path: "{sqlite_path.as_posix()}"',
+    cfg_text = (
+        Path("config.yaml")
+        .read_text(encoding="utf-8")
+        .replace(
+            'sqlite_path: "results/eval_runs.sqlite"',
+            f'sqlite_path: "{sqlite_path.as_posix()}"',
+        )
     )
     temp_cfg = tmp_path / "config.yaml"
     temp_cfg.write_text(cfg_text, encoding="utf-8")

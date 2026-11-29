@@ -131,9 +131,7 @@ class _FakeStore:
 
     def delete_by_sha256(self, file_sha256: str) -> None:
         self.deleted_hashes.append(file_sha256)
-        self.points = {
-            cid: p for cid, p in self.points.items() if p["file_sha256"] != file_sha256
-        }
+        self.points = {cid: p for cid, p in self.points.items() if p["file_sha256"] != file_sha256}
 
 
 class _CountingParser:

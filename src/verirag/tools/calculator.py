@@ -22,8 +22,7 @@ CALCULATOR_TOOL_SCHEMA: dict[str, Any] = {
                 "expression": {
                     "type": "string",
                     "description": (
-                        "Pure arithmetic expression, e.g. "
-                        "'(12450.0 - 11020.0) / 11020.0 * 100'"
+                        "Pure arithmetic expression, e.g. '(12450.0 - 11020.0) / 11020.0 * 100'"
                     ),
                 },
                 "unit_label": {

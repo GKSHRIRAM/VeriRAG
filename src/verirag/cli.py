@@ -216,8 +216,7 @@ def run_eval(
         invalid = [t for t in tier if t not in cfg.eval.tiers]
         if invalid:
             raise typer.BadParameter(
-                f"Unknown tier(s): {', '.join(invalid)}. "
-                f"Valid options: {', '.join(cfg.eval.tiers)}"
+                f"Unknown tier(s): {', '.join(invalid)}. Valid options: {', '.join(cfg.eval.tiers)}"
             )
         target_tiers = [cast(TierName, t) for t in tier]
 
