@@ -41,6 +41,7 @@ class CorpusConfig(BaseModel):
 
 
 class ChunkingConfig(BaseModel):
+    parser_backend: Literal["fast_layout", "docling"] = "fast_layout"
     prose_max_tokens: int = Field(gt=0)
     prose_overlap_tokens: int = Field(ge=0)
     table_max_tokens: int = Field(gt=0)

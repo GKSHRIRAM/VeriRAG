@@ -19,6 +19,7 @@ corpus:
   fiscal_years: [2024, 2025]
 
 chunking:
+  parser_backend: "fast_layout"
   prose_max_tokens: 512
   prose_overlap_tokens: 64
   table_max_tokens: 1024

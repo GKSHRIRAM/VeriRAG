@@ -19,6 +19,7 @@ build/
 
 # Corpus & runtime artifacts
 data/raw_pdfs/
+data/fixtures/
 results/
 *.sqlite
 *.sqlite-journal

@@ -90,6 +90,7 @@ class FilingIndexer:
         self.registry = registry
         self.store = store
         self.parser = parser or DoclingFilingParser(
+            backend=cfg.chunking.parser_backend,
             prose_max_tokens=cfg.chunking.prose_max_tokens,
             prose_overlap_tokens=cfg.chunking.prose_overlap_tokens,
             table_max_tokens=cfg.chunking.table_max_tokens,

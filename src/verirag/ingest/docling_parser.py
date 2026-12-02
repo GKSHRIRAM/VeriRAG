@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,7 @@ _UNIT_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _SEC_ITEM_RE = re.compile(r"\bitem\s+(\d{1,2}[a-z]?)\b", re.IGNORECASE)
+_MULTI_SPACE_SPLIT_RE = re.compile(r"\s{3,}")
 
 
 class ParsedChunk(BaseModel):
@@ -254,17 +256,33 @@ def chunk_prose(
     return chunks
 
 
+def _table_rows_to_markdown(rows: list[list[str]]) -> str:
+    """Convert extracted multi-column table rows into a normalized Markdown table."""
+    if not rows:
+        return ""
+    max_cols = max(len(r) for r in rows)
+    if max_cols < 2:
+        return ""
+    padded = [r + [""] * (max_cols - len(r)) for r in rows]
+    header = "| " + " | ".join(cell.replace("|", "/") for cell in padded[0]) + " |"
+    separator = "| " + " | ".join([":---"] * max_cols) + " |"
+    body = ["| " + " | ".join(cell.replace("|", "/") for cell in row) + " |" for row in padded[1:]]
+    return "\n".join([header, separator, *body])
+
+
 class DoclingFilingParser:
-    """Wraps IBM Docling DocumentConverter to emit structured prose and table chunks."""
+    """Wraps IBM Docling (and a low-RAM fast_layout fallback) to emit structured chunks."""
 
     def __init__(
         self,
         *,
+        backend: Literal["fast_layout", "docling"] = "fast_layout",
         prose_max_tokens: int = 512,
         prose_overlap_tokens: int = 64,
         table_max_tokens: int = 1024,
         converter: Any | None = None,
     ) -> None:
+        self.backend = "docling" if converter is not None else backend
         self.prose_max_tokens = prose_max_tokens
         self.prose_overlap_tokens = prose_overlap_tokens
         self.table_max_tokens = table_max_tokens
@@ -272,12 +290,196 @@ class DoclingFilingParser:
 
     def _get_converter(self) -> Any:
         if self._converter is None:
-            from docling.document_converter import DocumentConverter
+            from docling.datamodel.base_models import InputFormat
+            from docling.datamodel.pipeline_options import (
+                PdfPipelineOptions,
+                TableFormerMode,
+                TableStructureOptions,
+            )
+            from docling.document_converter import DocumentConverter, PdfFormatOption
 
-            self._converter = DocumentConverter()
+            # SEC 10-K PDFs here are born-digital text; skip OCR and bound RAM usage.
+            pipeline_options = PdfPipelineOptions(
+                do_ocr=False,
+                do_table_structure=True,
+                table_structure_options=TableStructureOptions(
+                    mode=TableFormerMode.FAST,
+                    do_cell_matching=True,
+                ),
+                generate_page_images=False,
+                generate_table_images=False,
+                layout_batch_size=1,
+                table_batch_size=1,
+                queue_max_size=2,
+                max_pages_in_flight=1,
+            )
+            self._converter = DocumentConverter(
+                format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)}
+            )
         return self._converter
 
     def parse_pdf(
+        self,
+        pdf_path: Path,
+        *,
+        doc_id: UUID,
+        metadata: FilingMetadata,
+        file_sha256: str,
+    ) -> list[ParsedChunk]:
+        """Convert a PDF filing into structured prose and table ParsedChunk records."""
+        if self.backend == "docling":
+            return self._parse_with_docling(
+                pdf_path,
+                doc_id=doc_id,
+                metadata=metadata,
+                file_sha256=file_sha256,
+            )
+        return self._parse_with_fast_layout(
+            pdf_path,
+            doc_id=doc_id,
+            metadata=metadata,
+            file_sha256=file_sha256,
+        )
+
+    def _parse_with_fast_layout(
+        self,
+        pdf_path: Path,
+        *,
+        doc_id: UUID,
+        metadata: FilingMetadata,
+        file_sha256: str,
+    ) -> list[ParsedChunk]:
+        """Parse born-digital PDFs quickly using pypdf layout spacing + atomic table chunking."""
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(pdf_path))
+        chunks: list[ParsedChunk] = []
+        current_section = "Overview"
+        current_heading: str | None = None
+        prose_buffer: list[str] = []
+        table_rows: list[list[str]] = []
+        table_page = 1
+        buffer_page = 1
+
+        def flush_prose() -> None:
+            nonlocal prose_buffer
+            if not prose_buffer:
+                return
+            combined = "\n\n".join(prose_buffer)
+            for piece in chunk_prose(
+                combined,
+                heading=current_heading,
+                max_tokens=self.prose_max_tokens,
+                overlap_tokens=self.prose_overlap_tokens,
+            ):
+                chunks.append(
+                    ParsedChunk(
+                        doc_id=doc_id,
+                        chunk_id=uuid4(),
+                        ticker=metadata.ticker,
+                        cik=metadata.cik,
+                        sector=metadata.sector,
+                        filing_type=metadata.filing_type,
+                        fiscal_year=metadata.fiscal_year,
+                        section=current_section,
+                        page_num=buffer_page,
+                        chunk_type="prose",
+                        unit_hint=None,
+                        file_sha256=file_sha256,
+                        is_active=False,
+                        text=piece,
+                        token_count=count_tokens(piece),
+                    )
+                )
+            prose_buffer = []
+
+        def flush_table() -> None:
+            nonlocal table_rows
+            if not table_rows:
+                return
+            if len(table_rows) < 2:
+                # Single columnar line is prose, not a multi-row financial table
+                prose_buffer.append(" ".join(table_rows[0]))
+                table_rows = []
+                return
+
+            preceding_context = " ".join(prose_buffer[-2:]) if prose_buffer else ""
+            flush_prose()
+            table_md = _table_rows_to_markdown(table_rows)
+            table_rows = []
+            if not table_md:
+                return
+
+            unit_hint = (
+                detect_unit_hint(table_md)
+                or detect_unit_hint(preceding_context)
+                or (detect_unit_hint(current_heading) if current_heading else None)
+            )
+            for table_chunk in chunk_markdown_table(
+                table_md,
+                max_tokens=self.table_max_tokens,
+                unit_hint=unit_hint,
+            ):
+                chunks.append(
+                    ParsedChunk(
+                        doc_id=doc_id,
+                        chunk_id=uuid4(),
+                        ticker=metadata.ticker,
+                        cik=metadata.cik,
+                        sector=metadata.sector,
+                        filing_type=metadata.filing_type,
+                        fiscal_year=metadata.fiscal_year,
+                        section=current_section,
+                        page_num=table_page,
+                        chunk_type="table",
+                        unit_hint=unit_hint,
+                        file_sha256=file_sha256,
+                        is_active=False,
+                        text=table_chunk,
+                        token_count=count_tokens(table_chunk),
+                    )
+                )
+
+        for page_num, page in enumerate(reader.pages, start=1):
+            raw_page = page.extract_text(extraction_mode="layout") or ""
+            for raw_line in raw_page.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    if table_rows:
+                        continue
+                    continue
+
+                cols = [c.strip() for c in _MULTI_SPACE_SPLIT_RE.split(stripped) if c.strip()]
+                if len(cols) >= 2:
+                    if not table_rows:
+                        table_page = page_num
+                    table_rows.append(cols)
+                    continue
+
+                if table_rows:
+                    flush_table()
+
+                if len(stripped) <= 140:
+                    canonical_section = normalize_sec_section(stripped)
+                    if canonical_section is not None and stripped.lower().startswith("item "):
+                        flush_prose()
+                        current_section = canonical_section
+                        current_heading = stripped[:160]
+                        buffer_page = page_num
+                        continue
+
+                if not prose_buffer:
+                    buffer_page = page_num
+                prose_buffer.append(stripped)
+
+            flush_table()
+            flush_prose()
+
+        flush_table()
+        flush_prose()
+        return chunks
+
+    def _parse_with_docling(
         self,
         pdf_path: Path,
         *,
@@ -383,9 +585,20 @@ class DoclingFilingParser:
                 current_heading = raw_text[:160]
                 buffer_page = page_num
             else:
+                if len(raw_text) <= 140:
+                    canonical_section = normalize_sec_section(raw_text)
+                    if canonical_section is not None and raw_text.lstrip().lower().startswith(
+                        "item "
+                    ):
+                        flush_prose()
+                        current_section = canonical_section
+                        current_heading = raw_text[:160]
+                        buffer_page = page_num
+                        continue
                 if not prose_buffer:
                     buffer_page = page_num
                 prose_buffer.append(raw_text)
 
         flush_prose()
+        gc.collect()
         return chunks

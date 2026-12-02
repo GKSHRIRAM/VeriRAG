@@ -119,3 +119,58 @@ def test_table_chunking_preserves_rows_headers_and_unit_banner() -> None:
 
     # Zero dropped or split data rows
     assert reconstructed_data_rows == rows
+
+
+def test_fast_layout_parser_extracts_item8_table_and_units(tmp_path: Path) -> None:
+    from uuid import uuid4
+
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table
+
+    from verirag.ingest.docling_parser import DoclingFilingParser
+
+    real_pdf = Path("data/raw_pdfs/NVDA_2025_10-K.pdf")
+    if real_pdf.is_file():
+        pdf_path = real_pdf
+    else:
+        pdf_path = tmp_path / "NVDA_2025_10-K.pdf"
+        styles = getSampleStyleSheet()
+        doc = SimpleDocTemplate(str(pdf_path), pagesize=letter)
+        doc.build(
+            [
+                Paragraph(
+                    "Item 8. Financial Statements and Supplementary Data", styles["Heading2"]
+                ),
+                Paragraph("Consolidated GAAP Summary (in millions).", styles["BodyText"]),
+                Spacer(1, 0.1 * inch),
+                Table(
+                    [
+                        ["Line Item", "FY2025 ($M)", "FY2024 ($M)"],
+                        ["Total Revenue", "130,497.00", "60,922.00"],
+                        ["Operating Income", "81,453.00", "32,972.00"],
+                    ],
+                    colWidths=[3.2 * inch, 1.8 * inch, 1.8 * inch],
+                ),
+            ]
+        )
+
+    cfg = load_config("config.yaml")
+    metadata = parse_filing_metadata(pdf_path, cfg)
+    parser = DoclingFilingParser(backend="fast_layout")
+    chunks = parser.parse_pdf(
+        pdf_path,
+        doc_id=uuid4(),
+        metadata=metadata,
+        file_sha256="f" * 64,
+    )
+
+    assert len(chunks) > 0
+    table_chunks = [c for c in chunks if c.chunk_type == "table"]
+    assert len(table_chunks) >= 1
+    rev_chunks = [c for c in table_chunks if "130,497" in c.text]
+    assert len(rev_chunks) >= 1
+    assert rev_chunks[0].section == "Item 8"
+    assert rev_chunks[0].unit_hint is not None
+    assert "millions" in rev_chunks[0].unit_hint.lower()

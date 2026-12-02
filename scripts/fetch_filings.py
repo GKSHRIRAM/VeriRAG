@@ -485,7 +485,8 @@ def download_filings(
         print(f"[FACTS] Wrote verified XBRL metrics to {dump_facts_path}")
 
     if with_amendment_fixture:
-        fixture_path = output_dir / f"{tickers[0]}_{years[-1]}_10-K-A.pdf"
+        fixtures_dir = output_dir.parent / "fixtures"
+        fixture_path = fixtures_dir / f"{tickers[0]}_{years[-1]}_10-K-A.pdf"
         build_amendment_fixture(fixture_path, ticker=tickers[0], fiscal_year=years[-1])
         print(f"[FIXTURE] {fixture_path}")
         saved.append(fixture_path)
