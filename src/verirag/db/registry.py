@@ -268,3 +268,87 @@ class DocumentRegistry:
                 """
             )
             return list(cur.fetchall())
+
+    def get_user_source_by_sha256(self, file_sha256: str) -> dict[str, Any] | None:
+        """Return existing user-uploaded source row for a given SHA-256 hash, if any."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT source_id, title, filename, source_type, file_sha256,
+                       page_count, chunk_count, is_active, created_at
+                FROM user_sources
+                WHERE file_sha256 = %s
+                """,
+                (file_sha256,),
+            )
+            row = cur.fetchone()
+            return dict(row) if row is not None else None
+
+    def upsert_user_source(
+        self,
+        *,
+        source_id: UUID,
+        title: str,
+        filename: str,
+        source_type: str,
+        file_sha256: str,
+        page_count: int,
+        chunk_count: int,
+    ) -> dict[str, Any]:
+        """Insert or update a user-uploaded source row in PostgreSQL."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO user_sources (
+                    source_id, title, filename, source_type, file_sha256,
+                    page_count, chunk_count, is_active
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
+                ON CONFLICT (file_sha256) DO UPDATE
+                SET title = EXCLUDED.title,
+                    filename = EXCLUDED.filename,
+                    page_count = EXCLUDED.page_count,
+                    chunk_count = EXCLUDED.chunk_count,
+                    is_active = TRUE
+                RETURNING source_id, title, filename, source_type, file_sha256,
+                          page_count, chunk_count, is_active, created_at
+                """,
+                (
+                    source_id,
+                    title,
+                    filename,
+                    source_type,
+                    file_sha256,
+                    page_count,
+                    chunk_count,
+                ),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            assert row is not None
+            return dict(row)
+
+    def list_user_sources(self) -> list[dict[str, Any]]:
+        """List all active user-uploaded NotebookLM sources newest first."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT source_id, title, filename, source_type, file_sha256,
+                       page_count, chunk_count, is_active, created_at
+                FROM user_sources
+                WHERE is_active = TRUE
+                ORDER BY created_at DESC
+                """
+            )
+            return list(cur.fetchall())
+
+    def delete_user_source(self, source_id: UUID) -> str | None:
+        """Delete a user-uploaded source and return its file_sha256 for Qdrant cleanup."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM user_sources WHERE source_id = %s RETURNING file_sha256",
+                (source_id,),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return str(row["file_sha256"]) if row is not None else None

@@ -25,18 +25,23 @@ class RetrievedChunk(BaseModel):
     page_num: int
     chunk_type: str = "prose"
     unit_hint: str | None = None
+    source_title: str | None = None
     file_sha256: str = ""
     text: str
     score: float = 0.0
 
     def format_citation(self) -> str:
-        """Render the canonical single-source-of-truth citation tag."""
+        """Render the canonical citation tag for SEC filings or universal uploads."""
+        if self.sector == "User-Upload" or self.fiscal_year == 0:
+            label = self.source_title or self.ticker or "Source"
+            return f"[{label} | {self.section} | p.{self.page_num}]"
         return f"[{self.ticker} | FY{self.fiscal_year} | {self.section} | p.{self.page_num}]"
 
 
 class SearchFilter(BaseModel):
     """Optional query-time metadata filters (is_active=True is always enforced)."""
 
+    doc_ids: list[str] | None = None
     ticker: str | None = None
     tickers: list[str] | None = None
     sector: str | None = None
@@ -57,6 +62,7 @@ class ChunkPoint:
 
 
 KEYWORD_INDEX_FIELDS: tuple[str, ...] = (
+    "doc_id",
     "ticker",
     "sector",
     "filing_type",
@@ -241,6 +247,13 @@ class QdrantHybridStore:
             models.FieldCondition(key="is_active", match=models.MatchValue(value=True))
         ]
         if filters is not None:
+            if filters.doc_ids:
+                must.append(
+                    models.FieldCondition(
+                        key="doc_id",
+                        match=models.MatchAny(any=list(filters.doc_ids)),
+                    )
+                )
             if filters.ticker:
                 must.append(
                     models.FieldCondition(
@@ -300,6 +313,7 @@ class QdrantHybridStore:
             page_num=int(payload.get("page_num", 1)),
             chunk_type=str(payload.get("chunk_type", "prose")),
             unit_hint=payload.get("unit_hint"),
+            source_title=payload.get("source_title"),
             file_sha256=str(payload.get("file_sha256", "")),
             text=str(payload.get("text", "")),
             score=float(getattr(point, "score", 0.0) or 0.0),

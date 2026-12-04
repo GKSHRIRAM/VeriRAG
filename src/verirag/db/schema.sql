@@ -29,3 +29,16 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     token_count     INT NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Universal user-uploaded NotebookLM-style sources (PDF, DOCX, MD, TXT, CSV, pasted text)
+CREATE TABLE IF NOT EXISTS user_sources (
+    source_id       UUID PRIMARY KEY,
+    title           TEXT NOT NULL,
+    filename        TEXT NOT NULL,
+    source_type     VARCHAR(20) NOT NULL,
+    file_sha256     CHAR(64) NOT NULL UNIQUE,
+    page_count      INT NOT NULL DEFAULT 1,
+    chunk_count     INT NOT NULL DEFAULT 0,
+    is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
