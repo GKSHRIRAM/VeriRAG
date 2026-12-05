@@ -256,3 +256,35 @@ async def test_groq_caller_retries_on_429_and_passes_reasoning_format() -> None:
     assert attempts == 2
     assert resp.content == "OK"
     assert seen_kwargs[0]["reasoning_format"] == "hidden"
+
+
+async def test_groq_caller_omits_reasoning_format_when_none_and_caps_context() -> None:
+    from verirag.generation.agent import format_untrusted_context
+
+    cfg = load_config("config.yaml").groq.generator.model_copy(
+        update={"min_delay_seconds": 0.0, "reasoning_format": None}
+    )
+    seen_kwargs: list[dict[str, Any]] = []
+
+    async def _fake_create(**kwargs: Any) -> Any:
+        seen_kwargs.append(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="OK", tool_calls=[]))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+        )
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create))
+    )
+    caller = GroqCaller(api_key="test", model_cfg=cfg, client=fake_client)
+    await caller.complete(messages=[{"role": "user", "content": "hi"}])
+    assert "reasoning_format" not in seen_kwargs[0]
+
+    huge_chunks = [
+        _sample_chunk().model_copy(update={"chunk_id": f"c{i}", "text": "A" * 6000})
+        for i in range(6)
+    ]
+    ctx = format_untrusted_context(huge_chunks, max_total_chars=16000)
+    assert len(ctx) <= 16500
+    assert "<retrieved_filing_context>" in ctx
+    assert "</retrieved_filing_context>" in ctx

@@ -81,7 +81,7 @@ class GroqModelConfig(BaseModel):
     model: str
     temperature: float = Field(ge=0.0, le=2.0)
     max_tokens: int = Field(gt=0)
-    reasoning_format: Literal["hidden", "parsed", "raw"] = "hidden"
+    reasoning_format: Literal["hidden", "parsed", "raw"] | None = "hidden"
     input_cost_per_1m_usd: float = Field(ge=0.0)
     output_cost_per_1m_usd: float = Field(ge=0.0)
     min_delay_seconds: float = Field(ge=0.0)
@@ -91,6 +91,19 @@ class GroqModelConfig(BaseModel):
 class GroqConfig(BaseModel):
     generator: GroqModelConfig
     judge: GroqModelConfig
+
+
+class LLMConfig(BaseModel):
+    """Universal OpenAI-compatible LLM config (Coarena primary, Groq fallback)."""
+
+    provider: Literal["auto", "coarena", "groq"] = "auto"
+    base_url: str = "https://coarena.ai/api/v1"
+    model: str = "gpt-6-2-sol"
+    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=4096, gt=0)
+    min_delay_seconds: float = Field(default=0.2, ge=0.0)
+    max_retries: int = Field(default=4, ge=0)
+    context_max_chars: int = Field(default=120000, gt=0)
 
 
 class TelemetryConfig(BaseModel):
@@ -111,6 +124,8 @@ class EnvSettings(BaseSettings):
         extra="ignore",
     )
 
+    coarena_api_key: str = ""
+    coarena_base_url: str = "https://coarena.ai/api/v1"
     groq_api_key: str = ""
     postgres_dsn: str = "postgresql://verirag:verirag@localhost:5432/verirag"
     qdrant_url: str = "http://localhost:6333"
@@ -124,6 +139,7 @@ class VeriRAGConfig(BaseModel):
     qdrant: QdrantConfig
     reranker: RerankerConfig
     calculator: CalculatorConfig
+    llm: LLMConfig = Field(default_factory=LLMConfig)
     groq: GroqConfig
     telemetry: TelemetryConfig = Field(default_factory=TelemetryConfig)
     eval: EvalConfig

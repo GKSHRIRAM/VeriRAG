@@ -37,6 +37,11 @@ def test_load_default_config() -> None:
     assert cfg.groq.judge.model == "qwen/qwen3.8-27b"
     assert cfg.groq.judge.temperature == 0.0
     assert cfg.groq.generator.reasoning_format == "hidden"
+    assert cfg.groq.generator.input_cost_per_1m_usd == 0.0
+    assert cfg.groq.generator.output_cost_per_1m_usd == 0.0
+    assert cfg.groq.judge.input_cost_per_1m_usd == 0.0
+    assert cfg.groq.judge.output_cost_per_1m_usd == 0.0
+    assert cfg.groq.judge.min_delay_seconds >= 6.0
     assert cfg.eval.tiers == [
         "tier1_dense_only",
         "tier2_dense_calc",

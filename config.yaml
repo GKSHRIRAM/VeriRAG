@@ -45,25 +45,41 @@ calculator:
   max_ast_depth: 16
   max_exponent: 100
 
+# Universal OpenAI-compatible LLM (Coarena Free API — 1M context window, $0)
+# Active models: gpt-6-2-sol, gpt-6-1-sol, gpt-6-1-terra, gpt-6-luna, gpt-6-astra
+llm:
+  provider: "auto"
+  base_url: "https://coarena.ai/api/v1"
+  model: "gpt-6-2-sol"
+  temperature: 0.1
+  max_tokens: 4096
+  min_delay_seconds: 0.2
+  max_retries: 4
+  context_max_chars: 120000
+
+# Groq Cloud Free Plan fallback / eval models (no paid plan required):
+#   openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b
+# Free Plan limits per model: 10 RPM / 100 RPD / 8,000 TPM / 200,000 TPD.
+# (Meta Llama 3.3 / 3.1 models moved to Enterprise-only on Groq.)
 groq:
   generator:
     model: "openai/gpt-oss-120b"
     temperature: 0.0
-    max_tokens: 2048
+    max_tokens: 1024
     reasoning_format: "hidden"
-    input_cost_per_1m_usd: 0.33
-    output_cost_per_1m_usd: 0.71
-    min_delay_seconds: 0.5
-    max_retries: 4
+    input_cost_per_1m_usd: 0.0
+    output_cost_per_1m_usd: 0.0
+    min_delay_seconds: 1.0
+    max_retries: 5
   judge:
     model: "qwen/qwen3.8-27b"
     temperature: 0.0
-    max_tokens: 1024
+    max_tokens: 512
     reasoning_format: "hidden"
-    input_cost_per_1m_usd: 0.80
-    output_cost_per_1m_usd: 4.00
-    min_delay_seconds: 1.0
-    max_retries: 4
+    input_cost_per_1m_usd: 0.0
+    output_cost_per_1m_usd: 0.0
+    min_delay_seconds: 6.5
+    max_retries: 5
 
 telemetry:
   jsonl_path: "results/telemetry.jsonl"
