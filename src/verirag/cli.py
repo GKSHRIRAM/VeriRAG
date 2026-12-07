@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 from typing import cast
 
+import psycopg
 import typer
 from rich.console import Console
 from rich.panel import Panel
@@ -33,6 +34,15 @@ def _root_callback() -> None:
     """VeriRAG command group."""
 
 
+def _print_connection_error(service: str, exc: Exception) -> None:
+    console.print(
+        f"[red]Cannot connect to {service}.[/red] "
+        "Start Docker services with [bold]docker desktop start[/bold] and "
+        "[bold]docker compose up -d --wait[/bold] first.\n"
+        f"[dim]{exc}[/dim]"
+    )
+
+
 @app.command("init-db")
 def init_db(
     config_path: Path = typer.Option(
@@ -45,7 +55,11 @@ def init_db(
     cfg = load_config(config_path)
 
     registry = DocumentRegistry(cfg.env.postgres_dsn)
-    registry.apply_schema()
+    try:
+        registry.apply_schema()
+    except psycopg.OperationalError as exc:
+        _print_connection_error("PostgreSQL", exc)
+        raise typer.Exit(code=1) from None
     console.print("[green]PostgreSQL schema applied successfully.[/green]")
 
     store = QdrantHybridStore(
@@ -53,7 +67,11 @@ def init_db(
         collection_name=cfg.qdrant.collection_name,
         dense_dim=cfg.qdrant.dense_dim,
     )
-    store.ensure_collection()
+    try:
+        store.ensure_collection()
+    except Exception as exc:
+        _print_connection_error("Qdrant", exc)
+        raise typer.Exit(code=1) from None
     console.print(
         f"[green]Qdrant collection '{cfg.qdrant.collection_name}' "
         "and payload indexes verified.[/green]"
@@ -67,14 +85,25 @@ def ingest(
         "--path",
         help="Directory containing SEC 10-K / 10-K/A PDF filings.",
     ),
+    parser_backend: str | None = typer.Option(
+        None,
+        "--parser",
+        help="Override parser backend: 'fast_layout' or 'docling'.",
+    ),
     config_path: Path = typer.Option(
         Path("config.yaml"),
         "--config",
         help="Path to VeriRAG YAML configuration file.",
     ),
 ) -> None:
-    """Run SHA-256 check, Docling parsing, and hybrid Qdrant indexing over PDF filings."""
+    """Run SHA-256 check, layout-aware parsing, and hybrid Qdrant indexing over PDF filings."""
     cfg = load_config(config_path)
+    if parser_backend is not None:
+        if parser_backend not in {"fast_layout", "docling"}:
+            raise typer.BadParameter("Expected --parser to be 'fast_layout' or 'docling'.")
+        cfg = cfg.model_copy(
+            update={"chunking": cfg.chunking.model_copy(update={"parser_backend": parser_backend})}
+        )
     registry = DocumentRegistry(cfg.env.postgres_dsn)
     store = QdrantHybridStore(
         url=cfg.env.qdrant_url,
@@ -83,13 +112,17 @@ def ingest(
     )
     indexer = FilingIndexer(cfg=cfg, registry=registry, store=store)
 
-    if path.is_file():
-        outcomes = [indexer.ingest_file(path, manifest_path=path.parent / "manifest.yaml")]
-    elif path.is_dir():
-        outcomes = indexer.ingest_directory(path)
-    else:
-        console.print(f"[red]Path not found: {path}[/red]")
-        raise typer.Exit(code=1)
+    try:
+        if path.is_file():
+            outcomes = [indexer.ingest_file(path, manifest_path=path.parent / "manifest.yaml")]
+        elif path.is_dir():
+            outcomes = indexer.ingest_directory(path)
+        else:
+            console.print(f"[red]Path not found: {path}[/red]")
+            raise typer.Exit(code=1)
+    except psycopg.OperationalError as exc:
+        _print_connection_error("PostgreSQL", exc)
+        raise typer.Exit(code=1) from None
 
     counts = {"indexed": 0, "amended": 0, "skipped_unchanged": 0, "failed": 0}
     for outcome in outcomes:
@@ -290,6 +323,32 @@ def report(
     cfg = load_config(config_path)
     render_benchmark_report(cfg.eval.sqlite_path, output, run_id=run_id)
     console.print(f"[green]Benchmark report written to {output}[/green]")
+
+
+@app.command("serve")
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for the web server."),
+    port: int = typer.Option(8000, "--port", help="Port for the web server."),
+    reload: bool = typer.Option(False, "--reload", help="Enable auto-reload for development."),
+    no_warmup: bool = typer.Option(
+        False,
+        "--no-warmup",
+        help="Skip ONNX cross-encoder warmup during server startup.",
+    ),
+    config_path: Path = typer.Option(
+        Path("config.yaml"),
+        "--config",
+        help="Path to VeriRAG YAML configuration file.",
+    ),
+) -> None:
+    """Launch the interactive VeriRAG chat UI and grounded API."""
+    import uvicorn
+
+    from verirag.web.app import create_app
+
+    web_app = create_app(config_path=config_path, warmup=not no_warmup)
+    console.print(f"[green]Starting VeriRAG chat interface at http://{host}:{port}[/green]")
+    uvicorn.run(web_app, host=host, port=port, reload=reload)
 
 
 if __name__ == "__main__":
