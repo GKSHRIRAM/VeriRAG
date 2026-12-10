@@ -78,6 +78,31 @@ verirag ingest --path data/raw_pdfs
 verirag query "What was NVDA's YoY revenue growth from FY2024 to FY2025?" --tier tier4_full
 ```
 
+### 5. Universal NotebookLM-Style Chat UI
+
+On Windows, use the one-command launcher (starts Docker Desktop if stopped, runs `init-db`, and launches the clean universal web workspace with zero hardcoded documents):
+
+```powershell
+.\scripts\start_app.ps1
+```
+
+Or launch manually:
+
+```bash
+docker desktop start        # Windows only, if daemon is stopped
+docker compose up -d --wait
+python -m verirag.cli init-db
+python -m verirag.cli serve
+# Open http://127.0.0.1:8000
+```
+
+Features:
+- **Pure Universal Workspace:** Only the documents you upload or paste appear in the sidebar and ground your chat answers (SEC 10-K benchmark filings remain isolated to the CLI/eval pipeline).
+- **Universal Document Uploads:** Click **`+ Add source`** in the sidebar to upload **PDF, DOCX, Markdown, TXT, or CSV** files (up to 25 MB, SHA-256 deduplicated) or **paste text/notes** directly.
+- **NotebookLM Source Checklist:** Check/uncheck exactly which uploaded documents ground each answer.
+- **Studio Prompts:** One-click **Briefing Doc**, **Key Takeaways**, **Study FAQ**, and **Compare Sources** starters.
+- **Coarena Free 1M-Context API (Primary) + Groq Fallback:** Add `COARENA_API_KEY` (OpenAI-compatible `https://coarena.ai/api/v1`, e.g. `gpt-6-2-sol` with 1M context window) in `.env` for synthesized answers, wider `top_k=12` retrieval recall, model switching, and thumbs up/down feedback (`POST /api/v1/feedback`). Without a key, the UI still works in real **Retrieval-Only mode** (live Qdrant hybrid RRF + 250ms ONNX reranker + clickable citations and source passages).
+
 ## 4-Tier Unconfounded Ablation Matrix
 
 Only one independent variable changes per tier:
