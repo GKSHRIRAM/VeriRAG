@@ -476,7 +476,7 @@ function openInspector(sources, highlightCitation = null) {
     const tagValues = [
       src.filing_type,
       src.chunk_type,
-      src.sector,
+      src.sector && src.sector !== "User-Upload" ? src.sector : null,
       src.unit_hint ? `unit: ${src.unit_hint}` : null,
     ].filter(Boolean);
     tags.innerHTML = tagValues.map((v) => `<span class="source-tag">${escapeHtml(v)}</span>`).join("");
@@ -690,7 +690,8 @@ async function fetchSources() {
   try {
     const resp = await fetch("/api/sources");
     const data = await resp.json();
-    state.sources = Array.isArray(data.sources) ? data.sources : [];
+    const rawSources = Array.isArray(data.sources) ? data.sources : [];
+    state.sources = rawSources.filter((s) => s.kind === "upload");
     const validIds = new Set(state.sources.map((s) => s.doc_id));
     if (!state.selectionInitialized) {
       state.selectedDocIds = new Set(validIds);
