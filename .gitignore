@@ -16,6 +16,17 @@ build/
 .ruff_cache/
 .mypy_cache/
 .coverage
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+
+# Local personal docs & scratch
+docs/
+.bla-hardened/
+*.log
+*.tmp
+*.bak
 
 # Corpus & runtime artifacts
 data/raw_pdfs/
