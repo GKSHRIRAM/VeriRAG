@@ -39,11 +39,13 @@ class CrossEncoderReranker:
         model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2",
         timeout_ms: int = 250,
         max_workers: int = 2,
+        threads: int = 1,
         scorer: Callable[[str, list[str]], list[float]] | None = None,
     ) -> None:
         self.model_name = model_name
         self.fastembed_model_name = _resolve_fastembed_model(model_name)
         self.timeout_ms = timeout_ms
+        self.threads = max(1, threads)
         self._scorer = scorer
         self._model: Any | None = None
         self._executor = ThreadPoolExecutor(
@@ -55,7 +57,10 @@ class CrossEncoderReranker:
         if self._model is None:
             from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-            self._model = TextCrossEncoder(model_name=self.fastembed_model_name)
+            self._model = TextCrossEncoder(
+                model_name=self.fastembed_model_name,
+                threads=self.threads,
+            )
         return self._model
 
     def _score_sync(self, query: str, texts: list[str]) -> list[float]:

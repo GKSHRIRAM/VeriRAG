@@ -38,6 +38,7 @@ results/
 *.sqlite-shm
 *.jsonl
 !data/eval/gold_dataset.jsonl
+!data/eval/stratified_12.jsonl
 
 # OS / editor noise
 .DS_Store

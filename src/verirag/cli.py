@@ -16,7 +16,7 @@ from verirag.db.registry import DocumentRegistry
 from verirag.eval.harness import AblationHarness
 from verirag.eval.judge import GroqJudge
 from verirag.eval.stats import render_benchmark_report
-from verirag.generation.agent import GroqCaller, VeriRAGAgent
+from verirag.generation.agent import GroqCaller, OpenAICompatibleCaller, VeriRAGAgent
 from verirag.ingest.indexer import FilingIndexer, HybridEmbedder
 from verirag.retrieval.qdrant_store import QdrantHybridStore, SearchFilter
 from verirag.retrieval.reranker import CrossEncoderReranker
@@ -235,14 +235,33 @@ def run_eval(
         "--limit",
         help="Optional cap on number of dataset queries to evaluate.",
     ),
+    dataset_path: Path | None = typer.Option(
+        None,
+        "--dataset",
+        help="Optional override path to evaluation JSONL dataset.",
+    ),
+    provider: str = typer.Option(
+        "auto",
+        "--provider",
+        help="LLM provider: 'auto', 'coarena', or 'groq'.",
+    ),
+    concurrency: int = typer.Option(
+        0,
+        "--concurrency",
+        help="Concurrent eval workers (0 = auto: 4 for coarena, 1 for groq).",
+    ),
     config_path: Path = typer.Option(
         Path("config.yaml"),
         "--config",
         help="Path to VeriRAG YAML configuration file.",
     ),
 ) -> None:
-    """Execute the 4-tier ablation harness against real Groq APIs and save to SQLite."""
+    """Execute the 4-tier ablation harness against live LLM APIs and save to SQLite."""
     cfg = load_config(config_path)
+    if provider not in {"auto", "coarena", "groq"}:
+        raise typer.BadParameter(
+            f"Unknown provider '{provider}'. Valid options: auto, coarena, groq."
+        )
     if all_tiers or not tier:
         target_tiers: list[TierName] = list(cfg.eval.tiers)
     else:
@@ -252,6 +271,46 @@ def run_eval(
                 f"Unknown tier(s): {', '.join(invalid)}. Valid options: {', '.join(cfg.eval.tiers)}"
             )
         target_tiers = [cast(TierName, t) for t in tier]
+
+    coarena_key = cfg.env.coarena_api_key.strip()
+    coarena_ok = bool(coarena_key) and coarena_key != "replace_me"
+    if provider == "coarena" or (provider == "auto" and coarena_ok):
+        active_provider = "coarena"
+        base_url = (cfg.env.coarena_base_url or cfg.llm.base_url).rstrip("/")
+        gen_model = cfg.llm.model
+        judge_model = "gpt-6-1-terra"
+        gen_caller: GroqCaller | OpenAICompatibleCaller = OpenAICompatibleCaller(
+            api_key=coarena_key,
+            base_url=base_url,
+            model=gen_model,
+            temperature=0.0,
+            max_tokens=1024,
+            min_delay_seconds=0.2,
+            max_retries=4,
+        )
+        judge_caller: GroqCaller | OpenAICompatibleCaller = OpenAICompatibleCaller(
+            api_key=coarena_key,
+            base_url=base_url,
+            model=judge_model,
+            temperature=0.0,
+            max_tokens=512,
+            min_delay_seconds=0.2,
+            max_retries=4,
+        )
+        effective_concurrency = concurrency if concurrency > 0 else 4
+    else:
+        active_provider = "groq"
+        gen_model = cfg.groq.generator.model
+        judge_model = cfg.groq.judge.model
+        gen_caller = GroqCaller(api_key=cfg.env.groq_api_key, model_cfg=cfg.groq.generator)
+        judge_caller = GroqCaller(api_key=cfg.env.groq_api_key, model_cfg=cfg.groq.judge)
+        effective_concurrency = concurrency if concurrency > 0 else 1
+
+    console.print(
+        f"[cyan]Running eval[/cyan] provider={active_provider} "
+        f"gen={gen_model} judge={judge_model} "
+        f"tiers={len(target_tiers)} concurrency={effective_concurrency}"
+    )
 
     registry = DocumentRegistry(cfg.env.postgres_dsn)
     corpus_count = len(registry.get_active_documents())
@@ -271,17 +330,22 @@ def run_eval(
     if cfg.reranker.warmup_on_start and "tier4_full" in target_tiers:
         reranker.warmup()
 
-    gen_caller = GroqCaller(api_key=cfg.env.groq_api_key, model_cfg=cfg.groq.generator)
-    judge_caller = GroqCaller(api_key=cfg.env.groq_api_key, model_cfg=cfg.groq.judge)
     agent = VeriRAGAgent(
         cfg=cfg,
         store=store,
         embedder=embedder,
         reranker=reranker,
         caller=gen_caller,
+        context_max_chars=10000 if active_provider == "groq" else 16000,
     )
     judge = GroqJudge(caller=judge_caller, model_cfg=cfg.groq.judge)
-    harness = AblationHarness(cfg=cfg, agent=agent, judge=judge)
+    harness = AblationHarness(
+        cfg=cfg,
+        agent=agent,
+        judge=judge,
+        generator_model_name=gen_model,
+        judge_model_name=judge_model,
+    )
 
     try:
         completed_id = asyncio.run(
@@ -289,7 +353,9 @@ def run_eval(
                 tiers=target_tiers,
                 run_id=run_id,
                 corpus_count=corpus_count,
+                dataset_path=dataset_path,
                 limit=limit,
+                concurrency=effective_concurrency,
             )
         )
     finally:

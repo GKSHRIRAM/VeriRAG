@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from datetime import UTC, datetime
@@ -219,11 +220,15 @@ class AblationHarness:
         agent: VeriRAGAgent,
         judge: GroqJudge,
         run_store: EvalRunStore | None = None,
+        generator_model_name: str | None = None,
+        judge_model_name: str | None = None,
     ) -> None:
         self.cfg = cfg
         self.agent = agent
         self.judge = judge
         self.run_store = run_store or EvalRunStore(cfg.eval.sqlite_path)
+        self.generator_model_name = generator_model_name or cfg.groq.generator.model
+        self.judge_model_name = judge_model_name or cfg.groq.judge.model
 
     async def run(
         self,
@@ -233,6 +238,7 @@ class AblationHarness:
         corpus_count: int = 0,
         dataset_path: Path | str | None = None,
         limit: int | None = None,
+        concurrency: int = 1,
     ) -> str:
         """Run requested ablation tiers and persist every result to SQLite."""
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -246,25 +252,26 @@ class AblationHarness:
         self.run_store.ensure_run(
             run_id=active_run_id,
             git_sha=read_git_sha(),
-            generator_model=self.cfg.groq.generator.model,
-            judge_model=self.cfg.groq.judge.model,
+            generator_model=self.generator_model_name,
+            judge_model=self.judge_model_name,
             corpus_count=corpus_count,
             dataset_path=str(ds_path),
         )
         already_done = self.run_store.completed_keys(active_run_id)
+        sem = asyncio.Semaphore(max(1, concurrency))
+        save_lock = asyncio.Lock()
 
-        for tier in target_tiers:
-            tier_cfg = TIER_CONFIGS[tier]
-            for query_spec in queries:
-                query_id = str(query_spec["query_id"])
-                if (tier, query_id) in already_done:
-                    continue
+        async def _eval_one(tier: TierName, tier_cfg: Any, query_spec: dict[str, Any]) -> None:
+            query_id = str(query_spec["query_id"])
+            if (tier, query_id) in already_done:
+                return
 
+            async with sem:
                 tickers = query_spec.get("tickers") or None
                 fiscal_years = query_spec.get("fiscal_years") or None
-                # Do not over-filter negative controls that target out-of-corpus companies/years
+                # Restrict abstention checks to SEC corpus tickers so user uploads never leak in
                 if query_spec.get("expected_abstention"):
-                    search_filter = None
+                    search_filter = SearchFilter(tickers=list(self.cfg.corpus.tickers))
                 else:
                     search_filter = SearchFilter(
                         tickers=tickers if tickers else None,
@@ -284,39 +291,53 @@ class AblationHarness:
                     tool_calls_count=agent_resp.telemetry.tool_calls_count,
                     tier_has_calculator=tier_cfg.calculator,
                 )
-                self.run_store.save_result(
-                    {
-                        "run_id": active_run_id,
-                        "tier": tier,
-                        "query_id": query_id,
-                        "category": query_spec["category"],
-                        "expected_abstention": bool(query_spec.get("expected_abstention", False)),
-                        "question": query_spec["question"],
-                        "gold_answer": str(query_spec.get("gold_answer", "")),
-                        "answer": agent_resp.answer,
-                        "faithfulness": scores.faithfulness,
-                        "answer_relevance": scores.answer_relevance,
-                        "context_recall": scores.context_recall,
-                        "numerical_accuracy": scores.numerical_accuracy,
-                        "abstention_correct": scores.abstention_correct,
-                        "failure_tag": scores.failure_tag,
-                        "rationale": scores.rationale,
-                        "retrieval_latency_ms": agent_resp.telemetry.retrieval_latency_ms,
-                        "rerank_status": agent_resp.telemetry.rerank_status,
-                        "rerank_latency_ms": agent_resp.telemetry.rerank_latency_ms,
-                        "rerank_fallback_used": agent_resp.telemetry.rerank_fallback_used,
-                        "tool_calls_count": agent_resp.telemetry.tool_calls_count,
-                        "llm_latency_ms": agent_resp.telemetry.llm_latency_ms,
-                        "input_tokens": agent_resp.telemetry.input_tokens,
-                        "output_tokens": agent_resp.telemetry.output_tokens,
-                        "estimated_cost_usd": agent_resp.telemetry.estimated_cost_usd,
-                        "judge_input_tokens": scores.judge_input_tokens,
-                        "judge_output_tokens": scores.judge_output_tokens,
-                        "judge_cost_usd": scores.judge_cost_usd,
-                        "cited_doc_ids": agent_resp.telemetry.cited_doc_ids,
-                    }
-                )
-                already_done.add((tier, query_id))
+                async with save_lock:
+                    self.run_store.save_result(
+                        {
+                            "run_id": active_run_id,
+                            "tier": tier,
+                            "query_id": query_id,
+                            "category": query_spec["category"],
+                            "expected_abstention": bool(
+                                query_spec.get("expected_abstention", False)
+                            ),
+                            "question": query_spec["question"],
+                            "gold_answer": str(query_spec.get("gold_answer", "")),
+                            "answer": agent_resp.answer,
+                            "faithfulness": scores.faithfulness,
+                            "answer_relevance": scores.answer_relevance,
+                            "context_recall": scores.context_recall,
+                            "numerical_accuracy": scores.numerical_accuracy,
+                            "abstention_correct": scores.abstention_correct,
+                            "failure_tag": scores.failure_tag,
+                            "rationale": scores.rationale,
+                            "retrieval_latency_ms": agent_resp.telemetry.retrieval_latency_ms,
+                            "rerank_status": agent_resp.telemetry.rerank_status,
+                            "rerank_latency_ms": agent_resp.telemetry.rerank_latency_ms,
+                            "rerank_fallback_used": agent_resp.telemetry.rerank_fallback_used,
+                            "tool_calls_count": agent_resp.telemetry.tool_calls_count,
+                            "llm_latency_ms": agent_resp.telemetry.llm_latency_ms,
+                            "input_tokens": agent_resp.telemetry.input_tokens,
+                            "output_tokens": agent_resp.telemetry.output_tokens,
+                            "estimated_cost_usd": agent_resp.telemetry.estimated_cost_usd,
+                            "judge_input_tokens": scores.judge_input_tokens,
+                            "judge_output_tokens": scores.judge_output_tokens,
+                            "judge_cost_usd": scores.judge_cost_usd,
+                            "cited_doc_ids": agent_resp.telemetry.cited_doc_ids,
+                        }
+                    )
+                    already_done.add((tier, query_id))
+
+        for tier in target_tiers:
+            tier_cfg = TIER_CONFIGS[tier]
+            pending = [q for q in queries if (tier, str(q["query_id"])) not in already_done]
+            if not pending:
+                continue
+            if concurrency <= 1:
+                for query_spec in pending:
+                    await _eval_one(tier, tier_cfg, query_spec)
+            else:
+                await asyncio.gather(*(_eval_one(tier, tier_cfg, q) for q in pending))
 
         self.run_store.mark_completed(active_run_id)
         return active_run_id

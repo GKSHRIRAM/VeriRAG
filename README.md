@@ -1,73 +1,88 @@
 # VeriRAG
 
-**A verifiable, universal NotebookLM-style document research workspace and hybrid RAG engine.**
-
-VeriRAG turns dense PDFs, DOCX files, Markdown notes, CSVs, and pasted text into a citation-backed Q&A workspace. Every answer is grounded in explicit source passages, guarded by a bounded-latency ONNX reranker and an AST-safe calculator tool, and evaluated with an unconfounded 4-tier ablation harness.
-
-> Looking for installation, API keys, Docker commands, and troubleshooting? Jump to **[SETUP.md](SETUP.md)**.
+Eliminates table-splitting hallucinations, mental-math errors, stale document revisions, and unbounded reranker latency across dense multi-table PDFs and universal user documents.
+Delivers a NotebookLM-style research workspace with clickable inline citations, deterministic AST math, hybrid Qdrant retrieval, and an unconfounded 4-tier ablation harness.
 
 ---
 
-## Why VeriRAG Exists (5 Production RAG Failure Modes Solved)
+## 4-Tier Unconfounded Ablation Matrix & Benchmark Status
 
-Most demo RAG apps break the moment documents get long, tabular, or quantitative. VeriRAG is engineered around five specific production failure modes:
+> **Zero-mock policy:** No placeholder or fabricated numbers are committed to this repository. `BENCHMARK_REPORT.md` is rendered exclusively from live LLM runs persisted to `results/eval_runs.sqlite` (`src/verirag/eval/stats.py`). Run the command below against your API key to generate it locally.
 
-| Failure Mode | Typical Failure | VeriRAG Solution |
-| :--- | :--- | :--- |
-| **Table destruction** | Fixed-size chunkers split tables mid-row, separating headers, units, and numbers | Atomic Markdown table chunking that repeats headers and unit banners (e.g., `*(in millions)*`) on continuations |
-| **Duplicate / stale indexing** | Re-running ingestion re-parses unchanged PDFs or serves superseded revisions | PostgreSQL SHA-256 gatekeeper (hash-before-parse skip) + atomic `is_active` lifecycle flip across Postgres and Qdrant |
-| **Lexical vs. semantic mismatch** | Dense embeddings miss exact codes, model IDs, line items, and acronyms | Hybrid Qdrant retrieval combining `BAAI/bge-small-en-v1.5` (384d dense) + `Qdrant/bm25` sparse vectors via native RRF (`k=60`) |
-| **Unbounded reranker tail latency** | CPU cross-encoders stall request threads under load | Thread-offloaded ONNX `ms-marco-MiniLM-L-6-v2` with a hard **250 ms** `asyncio.wait_for` cap and deterministic RRF fallback |
-| **LLM mental-math hallucinations** | Models approximate YoY growth, margins, and deltas in prose | Explicit AST-safe Python calculator tool with strict allowlist, DoS guards, and zero `eval`/`exec` primitives |
+| Tier | Config ID | Retrieval | Reranker | Calculator Tool | Variable Isolated |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Tier 1 | `tier1_dense_only` | Dense (`bge-small-en-v1.5`) | Off | Off | Raw baseline |
+| Tier 2 | `tier2_dense_calc` | Dense (`bge-small-en-v1.5`) | Off | On | AST calculator lift |
+| Tier 3 | `tier3_hybrid_calc` | Dense + BM25 (RRF `k=60`) | Off | On | Hybrid RRF lift |
+| Tier 4 | `tier4_full` | Dense + BM25 (RRF `k=60`) | ONNX (250 ms cap) | On | Reranker + fallback lift |
+
+*Benchmark corpus ready:* `data/eval/gold_dataset.jsonl` (`n=50` real FY2024–FY2025 SEC Form `10-K` queries: 15 single-hop, 15 multi-step arithmetic, 10 cross-company, 10 unanswerable) plus `data/eval/stratified_12.jsonl` (`n=12`, 3 per category for Groq Free Plan `100 RPD` limits).
+
+```bash
+# Full 50-query ablation (Coarena 1M-context API or paid tier)
+python -m verirag.cli eval --all-tiers --provider auto
+python -m verirag.cli report --output BENCHMARK_REPORT.md
+
+# Free-tier 12-query stratified run (Groq Free Plan, $0.00)
+python -m verirag.cli eval --provider groq --dataset data/eval/stratified_12.jsonl --all-tiers
+python -m verirag.cli report --output BENCHMARK_REPORT.md
+```
+
+*Last live audit status:* Docker (`postgres:16-alpine` + `qdrant/qdrant:v1.16.3`) healthy with 10 SEC 10-K filings indexed (`2,877` chunks); **93/93 pytest tests passing** (unit + live Docker integration). Live LLM benchmark execution is pending host RAM headroom (OpenBLAS/ONNX requires ~2 GB free commit memory alongside WSL2/Docker; CoArena API was in maintenance mode `503` during the audit).
 
 ---
 
 ## Architecture
 
-```text
-  [PDF / DOCX / MD / TXT / CSV / Pasted Text]
-                       │
-                       ▼
-        SHA-256 Gatekeeper (PostgreSQL 16) ── unchanged hash ──► Skip & Return Duplicate
-                       │ new / amended document
-                       ▼
-        Layout-Aware Parser (fast_layout default / Docling option)
-          • Header-aware prose windows (512 tok, 64 tok overlap)
-          • Atomic Markdown tables (repeated headers + unit banners)
-                       │
-                       ▼
-        Qdrant Hybrid Index (is_active=true enforced on every query)
-          • Dense:  BAAI/bge-small-en-v1.5 (384-dim cosine)
-          • Sparse: Qdrant/bm25 (IDF)
-                       │
-                       ▼
-   Query ──► Qdrant Native Prefetch + RRF (k=60, top-20)
-                       │
-                       ▼
-             ONNX Cross-Encoder Reranker (Xenova/ms-marco-MiniLM-L-6-v2)
-               • Bounded ThreadPoolExecutor(max_workers=2), 250ms timeout
-               • Timeout / error ──► fallback to RRF order + telemetry flag
-                       │
-                       ▼
-             LLM Provider Routing (strict <retrieved_filing_context> framing)
-               • Primary:  Coarena Free API (OpenAI-compatible, 1M context, top_k=12)
-               • Fallback: Groq Free Plan (openai/gpt-oss-120b, 8k TPM)
-               • No key:   Honest Retrieval-Only mode (ranked passages + citations)
-                       │ ◄──► AST-Safe Calculator Tool (zero eval/exec, DoS caps)
-                       ▼
-     Grounded Answer + Clickable Inline Citations + Source Passages + JSONL Telemetry
+```mermaid
+flowchart TD
+    subgraph Ingest["Ingestion Pipeline"]
+        U["Documents (PDF, DOCX, MD, TXT, CSV, Pasted Text)"] --> H["SHA-256 Gatekeeper (PostgreSQL 16)"]
+        H -- "Unchanged hash" --> S["Skip & Return Duplicate"]
+        H -- "New / Amended" --> P["Layout-Aware Parser (fast_layout / Docling)"]
+        P --> C["Atomic Tables (headers + unit banners) & Prose (512/64 tok)"]
+        C --> Q[("Qdrant Hybrid Index (bge-small 384d + BM25, is_active=true)")]
+    end
+
+    subgraph Query["Online Query Pipeline"]
+        UQ["User Question + Scoped Source IDs"] --> R["Qdrant Native Prefetch + RRF (k=60, top-20)"]
+        Q -.-> R
+        R --> RR["ONNX Cross-Encoder (250ms SLA Cap)"]
+        RR -- "Timeout / Error" --> FB["Deterministic RRF Fallback + Telemetry"]
+        RR -- "OK" --> CTX["Untrusted XML Context Wrapper"]
+        FB --> CTX
+        CTX --> LLM["LLM Router (Coarena 1M / Groq Free / Retrieval-Only)"]
+        LLM <--> CALC["AST-Safe Calculator (zero eval/exec, DoS guards)"]
+        LLM --> OUT["Cited Answer + Passage Inspector + JSONL Telemetry"]
+    end
 ```
+
+---
+
+## One-Command Quickstart
+
+```powershell
+# Windows PowerShell (starts Docker Desktop, Postgres/Qdrant, init-db, and web UI)
+.\scripts\start_app.ps1
+```
+
+```bash
+# macOS / Linux / manual startup (requires Docker + uv + Python 3.12)
+uv venv --python 3.12 && uv pip install -e ".[dev]" && cp .env.example .env && docker compose up -d --wait && python -m verirag.cli init-db && python -m verirag.cli serve
+```
+
+Open **http://127.0.0.1:8000**. Full setup, API keys, CLI reference, and troubleshooting live in **[SETUP.md](SETUP.md)**.
 
 ---
 
 ## Product Capabilities
 
-- **Universal NotebookLM-Style Workspace:** Upload **PDF, DOCX, Markdown, TXT, or CSV** files (up to 25 MB, SHA-256 deduplicated) or **paste raw notes** directly in the browser. Only your uploaded sources appear in the sidebar and ground your chat responses.
-- **Scoped Source Checklist:** Toggle exactly which uploaded sources are active for any question (`All` / `None` / per-document checkboxes).
-- **One-Click Studio Actions:** Start instantly with **Briefing Doc**, **Key Takeaways**, **Study FAQ**, or **Compare Sources** prompts.
-- **Inline Citations & Passage Inspector:** Click any inline citation chip (including chips rendered inside Markdown tables) to open the exact matching chunk, page number, section, and similarity score in the Source Passages drawer.
-- **Flexible LLM Support & Honest Degradation:** Use **Coarena's Free 1M-context API** (with live model selector and `↑`/`↓` reply feedback via `POST /api/v1/feedback`), fall back to **Groq Free Plan**, or run with zero API keys in **Retrieval-Only mode** backed by live Qdrant hybrid RRF and the 250 ms reranker.
-- **Light & Dark Editorial UI:** Clean, distraction-free interface with custom dark-mode scrollbars, conversation history management, and inline LaTeX math rendering.
+- **Universal NotebookLM-Style Workspace:** Upload **PDF, DOCX, Markdown, TXT, or CSV** files (up to 25 MB, SHA-256 deduplicated) or **paste raw notes** directly in the browser. Only your uploaded sources appear in the sidebar and ground your chat answers.
+- **Scoped Source Checklist:** Toggle exactly which uploaded sources ground each question (`All` / `None` / per-document checkboxes).
+- **One-Click Studio Actions:** Start with **Briefing Doc**, **Key Takeaways**, **Study FAQ**, or **Compare Sources** prompts.
+- **Inline Citations & Passage Inspector:** Click any inline citation chip (including chips inside Markdown tables) to inspect the exact matching chunk, page number, section, and score.
+- **Multi-Provider Routing & Honest Degradation:** Supports **Coarena Free 1M-context API** (with live model selector and `↑`/`↓` reply feedback), **Groq Free Plan** fallback, and zero-key **Retrieval-Only mode** backed by live Qdrant hybrid RRF + the 250 ms ONNX reranker.
+- **Light & Dark Editorial UI:** Clean workspace with custom dark-mode scrollbars, conversation history, and inline LaTeX math rendering.
 
 ---
 
@@ -75,51 +90,13 @@ Most demo RAG apps break the moment documents get long, tabular, or quantitative
 
 | Guarantee | Implementation |
 | :--- | :--- |
-| **Hash-before-parse idempotency** | Computes `file_sha256` before invoking the parser; unchanged documents short-circuit as `skipped_unchanged` (CLI) or `duplicate` (web uploads). |
-| **Atomic amendment reconciliation** | Non-deferrable partial unique index `idx_documents_one_active` guarantees at most one active revision per `(ticker, fiscal_year)` across PostgreSQL and Qdrant. |
-| **Bounded reranker SLA** | `CrossEncoderReranker` isolates ONNX inference in a bounded `ThreadPoolExecutor` wrapped in `asyncio.wait_for(..., timeout=0.25)`, recording `rerank_status` and `rerank_fallback_used` on every request. |
-| **AST-safe deterministic math** | `calculate_expression` enforces an explicit AST node allowlist, rejects booleans and nested exponentiation, caps length (`256`), depth (`16`), and exponent (`100`). Verified by a static AST test asserting zero `eval`, `exec`, `compile`, `sympify`, or `subprocess` calls in `src/verirag/`. |
-| **Prompt-injection boundary & abstention** | Retrieved passages are wrapped in `<retrieved_filing_context>` tags as untrusted reference data. Unanswerable questions return an explicit abstention message instead of hallucinating. |
-| **Unconfounded 4-tier evaluation** | Each tier changes exactly one independent variable, persisted to resumable SQLite with exact McNemar's test `p`-values and deterministic Python numeric grading. |
-
----
-
-## Quickstart
-
-Full setup details, environment variables, and troubleshooting live in **[SETUP.md](SETUP.md)**.
-
-```bash
-# 1. Install dependencies & configure .env
-uv venv --python 3.12 && uv pip install -e ".[dev]" && cp .env.example .env
-
-# 2. Start PostgreSQL 16 + Qdrant and initialize schema/indexes
-docker compose up -d --wait && python -m verirag.cli init-db
-
-# 3. Launch the VeriRAG web workspace at http://127.0.0.1:8000
-python -m verirag.cli serve
-```
-
-On Windows PowerShell, `.\scripts\start_app.ps1` starts Docker Desktop if needed, brings up Postgres and Qdrant, runs `init-db`, and launches the server in one command.
-
----
-
-## Evaluation & Ablation Harness
-
-The CLI also ships an isolated benchmarking pipeline (`scripts/fetch_filings.py` + `data/eval/gold_dataset.jsonl`) grounded in FY2024–FY2025 SEC Form `10-K` filings (`GOOGL`, `META`, `NVDA`, `MSFT`, `PYPL`). Benchmark filings never pollute the universal web workspace (`GET /api/sources` returns user uploads only).
-
-| Tier | Config ID | Retrieval | Reranker | Calculator | Variable Isolated |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Tier 1 | `tier1_dense_only` | Dense (`bge-small`) | Off | Off | Raw baseline |
-| Tier 2 | `tier2_dense_calc` | Dense (`bge-small`) | Off | On | AST calculator lift |
-| Tier 3 | `tier3_hybrid_calc` | Dense + BM25 (RRF `k=60`) | Off | On | Hybrid RRF lift |
-| Tier 4 | `tier4_full` | Dense + BM25 (RRF `k=60`) | ONNX (250 ms cap) | On | Reranker + fallback lift |
-
-```bash
-python -m verirag.cli eval --all-tiers
-python -m verirag.cli report --output BENCHMARK_REPORT.md
-```
-
-*Zero-mock policy:* No fabricated scores are checked into this repo. `BENCHMARK_REPORT.md` is generated solely from live evaluation runs persisted in `results/eval_runs.sqlite`.
+| **Hash-before-parse idempotency** | Computes `file_sha256` before parsing; unchanged documents return `skipped_unchanged` (CLI) or `duplicate` (web uploads). |
+| **Atomic amendment reconciliation** | Non-deferrable partial unique index `idx_documents_one_active` enforces at most one active revision per `(ticker, fiscal_year)` across Postgres and Qdrant. |
+| **Table atomicity** | Financial tables are never split mid-row; continuations repeat Markdown headers and detected unit banners (e.g., `*(in millions)*`). |
+| **Bounded 250 ms reranker SLA** | `CrossEncoderReranker` runs `Xenova/ms-marco-MiniLM-L-6-v2` (single-threaded option for low-RAM hosts) in a bounded `ThreadPoolExecutor` capped by `asyncio.wait_for(..., timeout=0.25)` with explicit RRF fallback telemetry. |
+| **AST-safe deterministic math** | `calculate_expression` enforces an explicit AST node allowlist, rejects booleans and nested exponentiation, caps length (`256`), depth (`16`), and exponent (`100`). Static AST test asserts zero `eval`, `exec`, `compile`, `sympify`, or `subprocess` calls in `src/verirag/`. |
+| **Prompt-injection boundary & abstention** | Retrieved context is framed inside `<retrieved_filing_context>` tags as untrusted data; unanswerable queries return an explicit abstention string. |
+| **Resumable multi-provider evaluation** | `verirag eval` supports `--provider auto|coarena|groq`, `--dataset`, `--concurrency`, and `--run-id` SQLite resume with exact McNemar's test `p`-values and deterministic Python numeric grading. |
 
 ---
 
@@ -133,7 +110,9 @@ VeriRAG/
 ├── pyproject.toml              # Package metadata, dependencies, Ruff & pytest config
 ├── SETUP.md                    # Complete installation, CLI & troubleshooting guide
 ├── data/
-│   └── eval/gold_dataset.jsonl # 50-query verified SEC 10-K evaluation set
+│   └── eval/
+│       ├── gold_dataset.jsonl      # 50-query verified SEC 10-K evaluation set
+│       └── stratified_12.jsonl     # 12-query balanced subset (3/category) for Groq Free Plan
 ├── scripts/
 │   ├── fetch_filings.py        # Optional SEC EDGAR 10-K + XBRL fixture downloader
 │   └── start_app.ps1           # One-command Windows launcher
@@ -159,5 +138,3 @@ ruff format --check src tests scripts
 ruff check src tests scripts
 pytest -q
 ```
-
-Test coverage includes AST calculator DoS and banned-primitive static audits, universal multi-format parsing, layout-aware table chunking, hash-before-parse short-circuiting, 250 ms reranker timeout fallback, FastAPI upload/source-scoping/feedback tests, deterministic numeric grading, McNemar's test, SQLite resume, and live Docker Postgres/Qdrant integration tests.

@@ -9,7 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from verirag.config import GroqModelConfig
-from verirag.generation.agent import ABSTENTION_MESSAGE, GroqCaller
+from verirag.generation.agent import ABSTENTION_MESSAGE, GroqResponse
 
 FailureTag = Literal[
     "retrieval_miss",
@@ -201,11 +201,31 @@ def _parse_json_object(content: str) -> dict[str, Any]:
 
 
 class GroqJudge:
-    """Strict JSON judge using Groq qwen/qwen3.8-27b at temperature=0.0."""
+    """Strict JSON judge supporting Groq and OpenAI-compatible callers at temperature=0.0."""
 
-    def __init__(self, caller: GroqCaller, model_cfg: GroqModelConfig) -> None:
+    def __init__(self, caller: Any, model_cfg: GroqModelConfig) -> None:
         self.caller = caller
         self.model_cfg = model_cfg
+
+    async def _complete_json(self, prompt: str) -> GroqResponse:
+        messages = [{"role": "user", "content": prompt}]
+        try:
+            return await self.caller.complete(
+                messages=messages,
+                response_format={"type": "json_object"},
+                temperature=0.0,
+            )
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            status_code = getattr(exc, "status_code", None) or (
+                getattr(response, "status_code", None) if response is not None else None
+            )
+            if status_code in {400, 422}:
+                return await self.caller.complete(
+                    messages=messages,
+                    temperature=0.0,
+                )
+            raise
 
     async def evaluate(
         self,
@@ -224,11 +244,7 @@ class GroqJudge:
 
         if expected_abstention:
             prompt = _build_abstention_prompt(query_spec["question"], answer)
-            resp = await self.caller.complete(
-                messages=[{"role": "user", "content": prompt}],
-                response_format={"type": "json_object"},
-                temperature=0.0,
-            )
+            resp = await self._complete_json(prompt)
             data = _parse_json_object(resp.content)
             llm_abst = int(bool(data.get("abstention_correct", 0)))
             det_abst = 1 if is_abstention(answer) else 0
@@ -258,11 +274,7 @@ class GroqJudge:
             contexts,
             str(query_spec.get("gold_answer", "")),
         )
-        resp = await self.caller.complete(
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-            temperature=0.0,
-        )
+        resp = await self._complete_json(prompt)
         data = _parse_json_object(resp.content)
         faithfulness = max(0.0, min(1.0, float(data.get("faithfulness", 0.0))))
         answer_relevance = max(0.0, min(1.0, float(data.get("answer_relevance", 0.0))))
