@@ -5,30 +5,28 @@ Delivers a NotebookLM-style research workspace with clickable inline citations, 
 
 ---
 
-## 4-Tier Unconfounded Ablation Matrix & Benchmark Status
+## 4-Tier Unconfounded Ablation Results
 
-> **Zero-mock policy:** No placeholder or fabricated numbers are committed to this repository. `BENCHMARK_REPORT.md` is rendered exclusively from live LLM runs persisted to `results/eval_runs.sqlite` (`src/verirag/eval/stats.py`). Run the command below against your API key to generate it locally.
+Live evaluation run **`groq_stratified_12`** persisted to SQLite and rendered in **[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)** (`n=12` balanced across 4 categories × 4 tiers = **48 evaluations**, 10 real FY2024–FY2025 SEC `10-K` filings / `2,877` chunks, `openai/gpt-oss-120b` generator + `qwen/qwen3.8-27b` judge on Groq Free Plan, **`$0.00` total cost**).
 
-| Tier | Config ID | Retrieval | Reranker | Calculator Tool | Variable Isolated |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Tier 1 | `tier1_dense_only` | Dense (`bge-small-en-v1.5`) | Off | Off | Raw baseline |
-| Tier 2 | `tier2_dense_calc` | Dense (`bge-small-en-v1.5`) | Off | On | AST calculator lift |
-| Tier 3 | `tier3_hybrid_calc` | Dense + BM25 (RRF `k=60`) | Off | On | Hybrid RRF lift |
-| Tier 4 | `tier4_full` | Dense + BM25 (RRF `k=60`) | ONNX (250 ms cap) | On | Reranker + fallback lift |
+| Tier | Faithfulness | Relevance | Context Recall | Num. Acc. | Abstention | Rerank Fallback % | p50/p95/p99 ms | Cost ($) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tier1_dense_only` | 1.000 | 0.556 | 0.667 | 33.3% | 100.0% | 0.0% | 1416.6/9979.7/15833.0 | $0.0000 |
+| `tier2_dense_calc` | 1.000 | 0.556 | 0.667 | 44.4% | 100.0% | 0.0% | 11788.9/23062.0/24763.7 | $0.0000 |
+| `tier3_hybrid_calc` | 1.000 | 0.778 | 0.833 | 77.8% | 100.0% | 0.0% | 18282.5/46739.9/48160.8 | $0.0000 |
+| `tier4_full` | 1.000 | 0.778 | 0.833 | 66.7% | 100.0% | 100.0% | 6107.8/46658.5/48080.1 | $0.0000 |
 
-*Benchmark corpus ready:* `data/eval/gold_dataset.jsonl` (`n=50` real FY2024–FY2025 SEC Form `10-K` queries: 15 single-hop, 15 multi-step arithmetic, 10 cross-company, 10 unanswerable) plus `data/eval/stratified_12.jsonl` (`n=12`, 3 per category for Groq Free Plan `100 RPD` limits).
+- **Key takeaways:** Adding the AST calculator lifted numerical accuracy **+11.1 pp** (`33.3%` → `44.4%`). Adding Hybrid Dense + BM25 RRF (`k=60`) drove the biggest gain: numerical accuracy **`77.8%` (+44.5 pp vs. Tier 1)**, Cross-Company recall **`0.333` → `0.833`**, and Cross-Company accuracy **`0.0%` → `66.7%`** (McNemar `p=0.2500` at `n=12`). On CPU, the `250 ms` ONNX cross-encoder SLA circuit breaker triggered `12/12` times (`timeout_fallback`, avg **`258.0 ms`**), proving bounded degradation to RRF order with zero hangs. *(Tier 3 vs. Tier 4 differed on 1 query, `calc_001`, under identical fallback passages.)*
+- *Note on latency:* `p50`/`p95` include Groq Free Plan `8,000 TPM` client-side pacing retries during sequential evaluation; online query retrieval + fallback executes in ~`260 ms`. Full `n=50` dataset (`data/eval/gold_dataset.jsonl`) is included for larger-quota runs.
 
 ```bash
-# Full 50-query ablation (Coarena 1M-context API or paid tier)
+# Reproduce the stratified Groq Free Plan run ($0.00)
+python -m verirag.cli eval --provider groq --dataset data/eval/stratified_12.jsonl --all-tiers --run-id groq_stratified_12
+python -m verirag.cli report --run-id groq_stratified_12 --output BENCHMARK_REPORT.md
+
+# Or run the full 50-query gold dataset (with higher quota / Coarena 1M-context API)
 python -m verirag.cli eval --all-tiers --provider auto
-python -m verirag.cli report --output BENCHMARK_REPORT.md
-
-# Free-tier 12-query stratified run (Groq Free Plan, $0.00)
-python -m verirag.cli eval --provider groq --dataset data/eval/stratified_12.jsonl --all-tiers
-python -m verirag.cli report --output BENCHMARK_REPORT.md
 ```
-
-*Last live audit status:* Docker (`postgres:16-alpine` + `qdrant/qdrant:v1.16.3`) healthy with 10 SEC 10-K filings indexed (`2,877` chunks); **93/93 pytest tests passing** (unit + live Docker integration). Live LLM benchmark execution is pending host RAM headroom (OpenBLAS/ONNX requires ~2 GB free commit memory alongside WSL2/Docker; CoArena API was in maintenance mode `503` during the audit).
 
 ---
 
@@ -108,6 +106,7 @@ VeriRAG/
 ├── docker-compose.yml          # PostgreSQL 16 + Qdrant v1.16.3
 ├── .env.example                # Environment variable template
 ├── pyproject.toml              # Package metadata, dependencies, Ruff & pytest config
+├── BENCHMARK_REPORT.md         # SQLite-backed 4-tier ablation report (real Groq run)
 ├── SETUP.md                    # Complete installation, CLI & troubleshooting guide
 ├── data/
 │   └── eval/

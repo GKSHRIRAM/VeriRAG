@@ -240,7 +240,8 @@ class GroqJudge:
         expected_abstention = bool(query_spec.get("expected_abstention", False))
         category = str(query_spec["category"])
         gold_numeric = query_spec.get("gold_numeric_value")
-        tolerance = float(query_spec.get("numeric_tolerance", 0.15))
+        raw_tolerance = query_spec.get("numeric_tolerance")
+        tolerance = float(raw_tolerance) if raw_tolerance is not None else 0.15
 
         if expected_abstention:
             prompt = _build_abstention_prompt(query_spec["question"], answer)
